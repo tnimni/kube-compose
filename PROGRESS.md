@@ -48,7 +48,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
     - `TestRefusesUnownedNetwork`: an unlabeled network is neither adopted nor deleted.
 
     Every test asserts that each pod, container, network and volume carries all five ownership labels, and that `down --volumes` leaves nothing behind. `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
-  - Last commit: (see next commit)
+  - Last commit: `78c7341`
 
 - [ ] **Phase 5: Reconciler, hooks, zero-downtime rollouts and CLI UX**
   - Status: `PENDING`
