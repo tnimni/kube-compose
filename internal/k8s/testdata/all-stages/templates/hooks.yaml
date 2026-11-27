@@ -1,0 +1,65 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: post-notify
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers: [{name: c, image: busybox}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pre-b
+  annotations:
+    helm.sh/hook: pre-install
+    helm.sh/hook-weight: "10"
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: c
+          image: busybox
+          envFrom:
+            - configMapRef:
+                name: settings
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pre-a
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-1"
+spec:
+  restartPolicy: Never
+  containers: [{name: c, image: busybox}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pre-c
+  annotations:
+    helm.sh/hook: pre-install
+    helm.sh/hook-weight: "10"
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers: [{name: c, image: busybox}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: smoke
+  annotations:
+    helm.sh/hook: test
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers: [{name: c, image: busybox}]

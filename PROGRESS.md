@@ -4,7 +4,7 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 1 (`PENDING`)
+**Current phase:** 2 (`PENDING`)
 
 ## Checklist
 
@@ -15,11 +15,12 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
   - Gate result (2026-11-27, macOS arm64, go1.27.4, golangci-lint 2.15.0): `CGO_ENABLED=0 make build` ok; `make lint` 0 issues; `./bin/kube-compose --help` exit 0; `make check-static` ok (host binaries report `CGO_ENABLED=0`; linux/amd64 + linux/arm64 builds are statically linked ELF). `go test -race ./...` passes.
   - Last commit: `3704da8`
 
-- [ ] **Phase 1: Helm v4 renderer, K8s decoder and DAG planner**
-  - Status: `PENDING`
+- [x] **Phase 1: Helm v4 renderer, K8s decoder and DAG planner**
+  - Status: `DONE`
   - Gate: `go test -race ./internal/helm/... ./internal/k8s/...`
   - Also verify: tests decode all 5 fixtures, assert exact DAG order and hook weight sorting, and `WARN` on `lookup`.
-  - Last commit: —
+  - Gate result (2026-11-27, macOS arm64, go1.27.4, helm.sh/helm/v4 v4.3.2, k8s.io/api v0.37.3): `CGO_ENABLED=1 go test -race ./internal/helm/... ./internal/k8s/...` ok. `TestDecodeAllFixtures` decodes all 5 fixtures into typed objects. `TestFixturePlans` and `TestAllStagesPlanOrder` assert exact DAG layers. `TestHookParsingAndWeightOrder`, `TestHookWeightOrderInPlan` and `TestSortHooksTieBreak` cover weight sorting. `TestLintLookupWarns` covers the `WARN` on `lookup`. `go test -race ./...` ok; `make lint` 0 issues; `make check-static` ok; `./bin/kube-compose --help` exit 0.
+  - Last commit: (pending)
 
 - [ ] **Phase 2: State store, spec hashing and volume materializer**
   - Status: `PENDING`
@@ -69,4 +70,9 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 - Phase 0: module path is `github.com/kube-compose/kube-compose` (no git remote yet; change in one commit if a real path is chosen).
 - Phase 0: macOS cannot produce fully static executables (libSystem is always dynamic), so `make check-static` verifies `CGO_ENABLED=0` on the host binaries and static linking on Linux cross-builds, which is what ships in `Containerfile.ctrl`.
 - Phase 0: fixtures use only `docker.io/library/busybox:1.36.1` to keep E2E pulls small. Fixed object names (`web`, `app`, `db`, `api`, `bad`) match the DNS names PLAN.md §6 tests expect. `ingress-probes` declares hook Jobs out of weight order (`seed` 5 before `migrate` -5) for the Phase 1 sorting test, plus an HPA behind `autoscaling.enabled` for unsupported-resource tests. Phase 1 still needs a `lookup` fixture under its own testdata.
+- Phase 1: `values.local.yaml` is auto-merged only for directory charts, from the chart directory, between the chart `values.yaml` and the `-f` files. Archives and `oci://` charts never auto-merge.
+- Phase 1: the DAG uses stage barriers (Namespace -> Config -> PreHooks -> Workloads -> Services -> Ingress -> PostHooks) plus explicit reference edges in `Node.Refs` (ConfigMap/Secret/PVC use, Service selector -> workload, Ingress -> Service). Hooks for the selected event run as a sequential chain by weight, then name.
+- Phase 1: `lint --strict` fails on `Unsupported` diagnostics, including scheduling fields such as affinity. Missing required references are always `ERROR`. `Degraded` findings and the `lookup` `WARN` never fail lint.
+- Phase 1: hooks for events kube-compose does not execute (test, rollback, delete) are listed in `Plan.Ignored` and linted as `Degraded`. Revisit delete hooks when `down` lands in Phase 5.
+- Phase 1: `internal/k8s/testdata/` holds the `lookup` and `all-stages` test charts.
 - Phase 0: `make build-ctrl-image` and `make test-e2e` exist but are gated in Phases 3 and 4+. `test/e2e` has no tests yet.

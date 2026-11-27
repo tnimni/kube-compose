@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lookup-ns
+data:
+  # The word lookup in plain text or a comment must not trigger a warning.
+  note: "no lookup call here"
+  {{- with (lookup "v1" "Namespace" "" .Release.Namespace) }}
+  uid: {{ .metadata.uid | quote }}
+  {{- end }}

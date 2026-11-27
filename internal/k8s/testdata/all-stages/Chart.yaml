@@ -1,0 +1,5 @@
+apiVersion: v2
+name: all-stages
+description: Test chart - one resource per DAG stage, hooks in every relevant event, plus ignored kinds.
+type: application
+version: 0.1.0
