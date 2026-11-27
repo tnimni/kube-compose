@@ -4,7 +4,7 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 2 (`PENDING`)
+**Current phase:** 3 (`PENDING`)
 
 ## Checklist
 
@@ -22,11 +22,12 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
   - Gate result (2026-11-27, macOS arm64, go1.27.4, helm.sh/helm/v4 v4.3.2, k8s.io/api v0.37.3): `CGO_ENABLED=1 go test -race ./internal/helm/... ./internal/k8s/...` ok. `TestDecodeAllFixtures` decodes all 5 fixtures into typed objects. `TestFixturePlans` and `TestAllStagesPlanOrder` assert exact DAG layers. `TestHookParsingAndWeightOrder`, `TestHookWeightOrderInPlan` and `TestSortHooksTieBreak` cover weight sorting. `TestLintLookupWarns` covers the `WARN` on `lookup`. `go test -race ./...` ok; `make lint` 0 issues; `make check-static` ok; `./bin/kube-compose --help` exit 0.
   - Last commit: `a382622`
 
-- [ ] **Phase 2: State store, spec hashing and volume materializer**
-  - Status: `PENDING`
+- [x] **Phase 2: State store, spec hashing and volume materializer**
+  - Status: `DONE`
   - Gate: `go test -race ./internal/state/... ./internal/materializer/... ./internal/k8s/...`
   - Also verify: no `ENOENT` for concurrent readers during symlink swaps; Secret mutation changes the spec hash; VIPs stable across upgrades.
-  - Last commit: —
+  - Gate result (2026-11-27, macOS arm64 and linux/arm64 in `golang:1.27`, go1.27.4, go.etcd.io/bbolt v1.5.0): `go test -race ./internal/state/... ./internal/materializer/... ./internal/k8s/...` ok on both OSes. `TestConcurrentReadersNeverENOENT` (8 readers, continuous swaps, GC running) had 0 read errors (Linux: 573k reads / 347 swaps with the symlink layout). `TestSpecHashSecretMutation` and `TestHashPodTemplateReferences` cover Secret and ConfigMap mutation changing the hash. `TestVIPsStableAcrossUpgrades` covers VIPs kept across upgrade and reopen. `TestSecretsFailClosedOnDisk` and `TestRealFilesystemDetection` cover tmpfs enforcement (`/dev/shm` detected on Linux). `go test -race ./...` ok; `make lint` 0 issues (also with `GOOS=linux`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
+  - Last commit: (pending)
 
 - [ ] **Phase 3: `kc-ctrl` management pod**
   - Status: `PENDING`
@@ -75,4 +76,10 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 - Phase 1: `lint --strict` fails on `Unsupported` diagnostics, including scheduling fields such as affinity. Missing required references are always `ERROR`. `Degraded` findings and the `lookup` `WARN` never fail lint.
 - Phase 1: hooks for events kube-compose does not execute (test, rollback, delete) are listed in `Plan.Ignored` and linted as `Degraded`. Revisit delete hooks when `down` lands in Phase 5.
 - Phase 1: `internal/k8s/testdata/` holds the `lookup` and `all-stages` test charts.
+- Phase 2: the state DB is opened per transaction (read-only opens take a shared flock), so a long `up` never blocks `ps`/`history`. Cross-command exclusion uses lease records in the `locks` bucket (`Store.Lock`/`TryLock`): 30s TTL refreshed every TTL/3, taken over when expired or when the holder PID is dead on the same host.
+- Phase 2: VIPs are `sha256(release, ns/name)`-preferred offsets with linear probing. New keys are allocated in sorted order. Existing allocations never move, and removal is explicit via `PruneVIPs`. The network address and `.1` (reserved for kc-ctrl) are never allocated, nor is the IPv4 broadcast address. Changing the CIDR of a release that already has allocations fails with `ErrCIDRChanged`.
+- Phase 2: the spec hash is sha256 over a length-prefixed encoding of the typed Pod template JSON plus `Kind/ns/name=<data hash>` for each referenced ConfigMap/Secret. An optional ref that is missing hashes as `absent`; a missing required ref is an error. The label uses `k8s.ShortHash` (16 hex chars). Secret `stringData` is merged over `data` before hashing.
+- Phase 2: macOS APFS returns `EINVAL` from `open(2)` when a symlink in the path is renamed over during resolution (reproduced standalone), so the Kubelet `..data` symlink swap is unsafe there. On darwin `..data` is a real directory exchanged with `renamex_np(RENAME_SWAP)`; the superseded payload is renamed `..<time>_retired`. Linux keeps the exact Kubelet symlink layout. Superseded generations are kept for a 2s grace, and the latest one always; `AtomicWriter.Prune` drops them immediately.
+- Phase 2: Secret files are capped at `0600` (owner-readable; `defaultMode: 0400` honored) in `0700` dirs. `DefaultSecretRoot` is `$XDG_RUNTIME_DIR/kube-compose`, falling back to `/run/user/$UID/kube-compose`, or `/run/kube-compose` as root. The tmpfs check runs before any secret byte is written. macOS has no tmpfs, so Secret volumes there fail closed without `--allow-disk-secrets`; Phase 4 must decide how Podman Machine gets Secrets (e.g. materialize inside the VM). SELinux `:z`/`:Z` relabeling is a bind-mount option and belongs to Phase 4.
+- Phase 2: projected volumes support only `configMap`/`secret` sources; a projection containing any Secret is treated as a Secret volume (tmpfs, 0600).
 - Phase 0: `make build-ctrl-image` and `make test-e2e` exist but are gated in Phases 3 and 4+. `test/e2e` has no tests yet.
