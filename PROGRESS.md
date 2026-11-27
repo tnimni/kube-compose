@@ -4,7 +4,7 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 4 (`PENDING`)
+**Current phase:** 5 (`PENDING`)
 
 ## Checklist
 
@@ -36,11 +36,19 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
   - Gate result (2026-11-27, macOS arm64 and linux/arm64 in `golang:1.27`, go1.27.4, miekg/dns v1.1.73, fsnotify v1.10.1, Docker 29.5.2): `CGO_ENABLED=1 go test -race ./internal/ctrl/... && make build-ctrl-image` exit 0. `TestIntegration` (`internal/ctrl/ctrl_test.go`) starts kc-ctrl against mock backends and checks three things. (1) DNS resolves `svc.default.svc.cluster.local`, short names, SRV, and headless ready-only IPs, with loopback upstreams stripped. (2) After `/readyz` flips 200 to 503, the backend leaves L4 and L7 routing in about 1 probe interval (93 to 100 ms at a 100 ms interval; the limit asserted is 2 intervals), and headless DNS and `/status` follow. (3) An fsnotify-driven reload to generation 2 adds a Service, with L4, Ingress and DNS all serving it. Across that reload, about 3,100 requests (pooled and fresh connections, L4 and L7), 2 slow in-flight requests and a long-lived L4 connection had 0 failures. Image: 8.9 MB uncompressed rootfs (limit 15 MB), user `65532:65532`. A smoke run with `--read-only --cap-drop=ALL` passed `-healthcheck`. `go test -race ./...` ok; `make lint` 0 issues (also with `GOOS=linux`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
   - Last commit: `a8f9550`
 
-- [ ] **Phase 4: Podman native driver**
-  - Status: `PENDING`
+- [x] **Phase 4: Podman native driver**
+  - Status: `DONE`
   - Gate: `make test-e2e` †
   - Also verify: on real rootless Podman, `minimal-web`, `init-and-sidecar` and `stateful-headless` prove `localhost` sharing, init ordering, ordinal volumes and cross-pod DNS.
-  - Last commit: —
+  - Gate result (2026-11-27, macOS arm64, go1.27.4, rootless Podman 6.2.1 in Podman Machine `kc-e2e` (libkrun, Fedora CoreOS, netavark 2.1.0, pasta, cgroup v2, SELinux enforcing)): `make test-e2e` (RUNTIME=podman) exit 0. It builds the kc-ctrl image into the Podman store (9.0 MB, user `65532:65532`) and then passes 5 tests in 89s:
+    - `TestMinimalWeb`: `web`, `web.default` and `web.default.svc.cluster.local` resolve via kc-ctrl DNS to the VIP, and the request is served from another Pod. Both replicas served VIP traffic. Secret volume (mode `0400`) and Secret env are present, and the 32Mi memory limit reached the cgroup.
+    - `TestInitAndSidecar`: `init-1` finished before `init-2` started, both exited 0, and both finished before the main containers. The order file is `init-1\ninit-2`, and the sidecar reads the server over `localhost`.
+    - `TestStatefulHeadless`: `db-1` starts after `db-0` is Ready. Each ordinal owns `data-db-N` and keeps it across `down`/`up`. Headless DNS returns both ready Pod IPs, and `db-1.db:8080` is reachable from `db-0`.
+    - `TestSecondaryIPMode`: the fallback without Netavark routes serves the Service from a secondary VIP in the project subnet.
+    - `TestRefusesUnownedNetwork`: an unlabeled network is neither adopted nor deleted.
+
+    Every test asserts that each pod, container, network and volume carries all five ownership labels, and that `down --volumes` leaves nothing behind. `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
+  - Last commit: (see next commit)
 
 - [ ] **Phase 5: Reconciler, hooks, zero-downtime rollouts and CLI UX**
   - Status: `PENDING`
@@ -66,6 +74,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 
 - ~~2026-11-27: `go` and `golangci-lint` missing from `PATH`.~~ Resolved 2026-11-27: both installed via Homebrew.
 - Phase 6 on macOS: the `quadlet` generator is Linux-only, so the dry run needs a Linux host or the Podman Machine VM.
+- E2E on macOS needs a running rootless Podman Machine. Phase 4 created `kc-e2e` (`podman machine init --cpus 4 --memory 4096 --disk-size 30 kc-e2e`). Start it with `podman machine start kc-e2e`; the driver finds its API socket under `$TMPDIR/podman/`.
 
 ## Notes
 
@@ -90,3 +99,12 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 - Phase 3: an unprobed Pod counts as ready. A Pod with probes is ready only when every probed container has started and is ready. Pods are probed at their Pod IP through the bridge, so Phase 4 must put kc-ctrl on the project network. Liveness is not handled by kc-ctrl (runtime healthchecks, Phase 4).
 - Phase 3: `/status` on `adminAddr` reports generation, per-Pod and per-container probe state, ready endpoints per Service, listeners, Ingress and DNS. `/readyz` returns 200 once a config is loaded. `kc-ctrl -healthcheck` exists because the scratch image has no curl, so the runtime healthcheck runs it. The image includes CA roots for ACME and HTTPS probes. gRPC probes speak h2c through stdlib `http.Transport`, so gRPC is a test-only dependency.
 - Phase 3: `make build-ctrl-image` prefers a reachable podman, then a reachable docker. It measures the uncompressed rootfs (`build --output type=tar`), because containerd-backed Docker reports compressed size from `image inspect`. It also asserts the image user is `65532:65532`. Podman on this Mac has no machine, so the gate ran on Docker Desktop.
+- Phase 4: `internal/runtime/podman` is a pure net/http libpod client (`/v5.0.0/libpod`, which also works on Podman 6). Socket discovery order: `$CONTAINER_HOST` (`unix://` only), `$XDG_RUNTIME_DIR/podman/podman.sock`, `/run/user/$UID/...`, `/run/podman/podman.sock`, then the Podman Machine sockets on macOS. Every create validates the five ownership labels. Every inspect, stop or remove refuses resources without them (`runtime.ErrNotOwned`). Named volumes must exist before `CreatePod`, so Podman never creates unlabeled volumes implicitly.
+- Phase 4: the network layout per release is `kc-<release>`, a /24 from `10.90.0.0/16` (hash-preferred, skipping used subnets), with Netavark DNS disabled. Addresses: `.1` gateway, `.2` kc-ctrl (static), Pod leases `.3`-`.127`, and `.128/25` for Service IPs in secondary mode. In route mode the network carries the static route `10.96.0.0/16 via .2`. The mode is recorded in the network label `io.kube-compose.vip-mode`. `--vip-mode auto` picks route mode when netavark is >= 1.9, and can be forced with `--vip-mode route|secondary`.
+- Phase 4: kc-ctrl Pod. A short-lived `net-setup` initContainer (the kc-ctrl image, `-net-setup`, only `CAP_NET_ADMIN`, read-only rootfs) adds either a `local 10.96.0.0/16 dev lo` route or `/32` secondary IPs on `eth0`. It uses pure-Go netlink in `internal/ctrl/netsetup`. The long-running kc-ctrl container stays at UID 65532, `CAP_DROP=ALL`, read-only, and has no socket mount. The Pod sets `net.ipv4.ip_unprivileged_port_start=0` (it only affects its own netns), so kc-ctrl binds `:53` and VIP ports < 1024. Its liveness is a native healthcheck (`kc-ctrl -healthcheck`, `HealthOnFailure=restart`). kube-compose reads `/status` by running `kc-ctrl -status` through the exec API. The config lives in `$XDG_DATA_HOME/kube-compose/ctrl/<release>/` and is written via a temp file plus rename.
+- Phase 4: App Pods get `--dns <kc-ctrl IP>`, the search domains `<ns>.svc.cluster.local svc.cluster.local cluster.local`, and `ndots:5`. Runtime names are `<release>_<ns>_<pod>` and `<pod>_<container>`; underscores cannot appear in Kubernetes names. Pod names follow Kubernetes: `web-<hash10>-<5>`, `db-0`. `StartPod` starts infra, runs the labeled initContainers in index order (each must exit 0, otherwise it returns `InitError` with a log tail), then starts the main containers. `RunOneShot` runs Jobs and hooks.
+- Phase 4: Mapping. `livenessProbe` becomes a native healthcheck with `HealthOnFailure=restart`: exec maps directly, httpGet uses wget/curl and tcpSocket uses `nc` inside the container, and a startupProbe budget extends the start period. Limits map to cgroup limits; a limit is dropped with a warning when its controller is not delegated. `securityContext` maps to user, caps, read-only rootfs, no-new-privileges and seccomp. emptyDir becomes a per-Pod labeled volume (tmpfs for `medium: Memory`). PVCs and claim templates become `<release>_<ns>_<claim>`. ConfigMap, Secret and projected volumes are materialized bind mounts with `:Z` when SELinux is on. `--dev-mount` adds a rw bind with `:z` plus `keep-id` when rootless, and folds into the spec hash.
+- Phase 4: on macOS, Secrets go to `$XDG_DATA_HOME/kube-compose/secrets`, because `/run` is neither present nor VM-shared there. They still fail closed without `--allow-disk-secrets`. The E2E suite passes that flag only on darwin. Follow-up: materialize Secrets on tmpfs inside the VM.
+- Phase 4: `up` and `down` are minimal; Phase 5 owns diff, rolling updates and full hook semantics. `up` keeps Pods whose name and spec hash are unchanged, replaces the rest (create the new Pod, then remove the old one), removes Pods that left the chart, and runs Jobs and hooks synchronously (`backoffLimit` retries, Pod removed afterwards). `down` removes Pods (kc-ctrl last), emptyDir volumes, the network and the materialized and ctrl dirs, keeps PVC volumes unless `--volumes`, and prunes VIPs. CronJobs are skipped with a warning. `UnprivilegedPortStart` is -1 (unknown) for remote engines such as Podman Machine.
+- Phase 4: `make build-ctrl-image` now measures size with `create` plus `export` of the rootfs, because `build --output` is unsupported on remote Podman. It works on both Podman and Docker.
+- Phase 4 follow-up: after a full Pod restart (e.g. a VM reboot through `podman-restart`), the kc-ctrl `net-setup` init container does not re-run on its own. `up` re-runs it through `StartPod`.

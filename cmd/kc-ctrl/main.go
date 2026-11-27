@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/kube-compose/kube-compose/internal/ctrl"
+	"github.com/kube-compose/kube-compose/internal/ctrl/netsetup"
 	"github.com/kube-compose/kube-compose/internal/version"
 	ctrlv1 "github.com/kube-compose/kube-compose/pkg/ctrlconfig/v1"
 )
@@ -48,8 +50,19 @@ func run(args []string, stdout, stderr io.Writer) error {
 	logLevel := fset.String("log-level", "info", "log level: debug, info, warn, error")
 	showVersion := fset.Bool("version", false, "print version and exit")
 	healthcheck := fset.Bool("healthcheck", false, "probe the local admin /healthz endpoint and exit (for runtime healthchecks)")
+	printStatus := fset.Bool("status", false, "print the local admin /status JSON and exit")
+	netSetup := fset.Bool("net-setup", false, "configure Service IPs in this network namespace and exit (needs CAP_NET_ADMIN)")
+	localCIDRs := fset.String("local-cidr", "", "with -net-setup: comma-separated CIDRs routed locally on lo (route mode)")
+	secondaryCIDR := fset.String("secondary-cidr", "", "with -net-setup: CIDR whose addresses are added as /32 secondary IPs")
+	iface := fset.String("iface", "eth0", "with -net-setup: interface for secondary IPs")
 	if err := fset.Parse(args); err != nil {
 		return err
+	}
+	if *netSetup {
+		return runNetSetup(stdout, *localCIDRs, *secondaryCIDR, *iface)
+	}
+	if *printStatus {
+		return fetchAdmin(opts.AdminAddr, "/status", stdout)
 	}
 	if *showVersion {
 		_, err := fmt.Fprintln(stdout, "kc-ctrl", version.String())
@@ -77,6 +90,20 @@ func run(args []string, stdout, stderr io.Writer) error {
 // checkHealth GETs /healthz on the admin address. It exists because the
 // scratch image has no curl or wget for runtime healthchecks.
 func checkHealth(addr string) error {
+	var body strings.Builder
+	err := fetchAdmin(addr, "/healthz", &body)
+	if errors.Is(err, errHTTPStatus) {
+		return errors.New("unhealthy: " + strings.TrimSpace(body.String()))
+	}
+	return err
+}
+
+var errHTTPStatus = errors.New("unexpected HTTP status")
+
+// fetchAdmin GETs path on the local admin server and copies the body to
+// out. kube-compose runs `kc-ctrl -status` through the runtime's exec API
+// to read /status without publishing the admin port.
+func fetchAdmin(addr, path string, out io.Writer) error {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return err
@@ -86,7 +113,7 @@ func checkHealth(addr string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, port)+"/healthz", http.NoBody)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, port)+path, http.NoBody)
 	if err != nil {
 		return err
 	}
@@ -95,9 +122,46 @@ func checkHealth(addr string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if _, err := io.Copy(out, io.LimitReader(resp.Body, 16<<20)); err != nil {
+		return err
+	}
 	if resp.StatusCode != http.StatusOK {
-		return errors.New("unhealthy: " + strings.TrimSpace(string(body)))
+		return fmt.Errorf("%w %d", errHTTPStatus, resp.StatusCode)
 	}
 	return nil
+}
+
+// runNetSetup applies netsetup.Plan in the current network namespace.
+func runNetSetup(stdout io.Writer, localCIDRs, secondaryCIDR, iface string) error {
+	var plan netsetup.Plan
+	for _, c := range strings.Split(localCIDRs, ",") {
+		if c = strings.TrimSpace(c); c == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(c)
+		if err != nil {
+			return fmt.Errorf("-local-cidr: %w", err)
+		}
+		plan.LocalCIDRs = append(plan.LocalCIDRs, p)
+	}
+	if secondaryCIDR != "" {
+		p, err := netip.ParsePrefix(secondaryCIDR)
+		if err != nil {
+			return fmt.Errorf("-secondary-cidr: %w", err)
+		}
+		ips, err := netsetup.ExpandRange(p)
+		if err != nil {
+			return err
+		}
+		plan.SecondaryIPs, plan.Interface = ips, iface
+	}
+	if len(plan.LocalCIDRs) == 0 && len(plan.SecondaryIPs) == 0 {
+		return errors.New("-net-setup needs -local-cidr or -secondary-cidr")
+	}
+	if err := netsetup.Apply(plan); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(stdout, "kc-ctrl net-setup: %d local routes, %d secondary IPs on %s\n",
+		len(plan.LocalCIDRs), len(plan.SecondaryIPs), iface)
+	return err
 }

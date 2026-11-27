@@ -25,7 +25,7 @@ provides Service DNS, proxying, Ingress, probes and CronJobs.`,
 		SilenceErrors: true,
 		Version:       version.String(),
 	}
-	root.AddCommand(newVersionCmd(), newTemplateCmd(), newLintCmd())
+	root.AddCommand(newVersionCmd(), newTemplateCmd(), newLintCmd(), newUpCmd(), newDownCmd())
 	return root
 }
 

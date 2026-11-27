@@ -70,8 +70,11 @@ type NetworkSpec struct {
 	Subnet   string // optional CIDR; runtime chooses when empty
 	Gateway  string // optional
 	Internal bool
-	Routes   []Route
-	Labels   map[string]string
+	// IPRange restricts dynamic address allocation to "start-end" inside
+	// Subnet, leaving the rest for static addresses (kc-ctrl, Service IPs).
+	IPRange string
+	Routes  []Route
+	Labels  map[string]string
 }
 
 // NetworkInfo is the realized state of a network.
@@ -87,6 +90,11 @@ type NetworkInfo struct {
 type VolumeSpec struct {
 	Name   string
 	Labels map[string]string
+	// Medium "Memory" creates a RAM-backed (tmpfs) volume, as for an
+	// emptyDir with medium: Memory.
+	Medium string
+	// SizeBytes caps a Memory volume; 0 means the runtime default.
+	SizeBytes int64
 }
 
 // Mount kinds.
@@ -172,7 +180,9 @@ type PodSpec struct {
 	Containers     []ContainerSpec
 	RestartPolicy  string // "Always" | "OnFailure" | "Never"
 	UserNS         string // e.g. "keep-id"
-	Labels         map[string]string
+	// Sysctls are namespaced (net.*) sysctls applied to the Pod.
+	Sysctls map[string]string
+	Labels  map[string]string
 }
 
 // ContainerStatus is the observed state of a container.
@@ -182,6 +192,10 @@ type ContainerStatus struct {
 	State    string // "created" | "running" | "exited" | ...
 	ExitCode int
 	Health   string // "" | "starting" | "healthy" | "unhealthy"
+	// Init marks an initContainer.
+	Init       bool
+	StartedAt  time.Time
+	FinishedAt time.Time
 }
 
 // PodStatus is the observed state of a Pod.

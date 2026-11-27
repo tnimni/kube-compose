@@ -40,12 +40,13 @@ build-ctrl-image:
 	$(CONTAINER_ENGINE) build -f Containerfile.ctrl \
 		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) \
 		-t $(CTRL_IMAGE) .
-	@# Size limit applies to the uncompressed root filesystem (a cached
-	@# rebuild exported as a tar). image inspect .Size is the compressed
-	@# content size on containerd-backed Docker, so it is not used.
-	@size=$$($(CONTAINER_ENGINE) build -q -f Containerfile.ctrl \
-		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) \
-		--output type=tar,dest=- . | wc -c | tr -d ' '); \
+	@# Size limit applies to the uncompressed root filesystem, measured by
+	@# exporting a created (never started) container. image inspect .Size
+	@# is the compressed content size on containerd-backed Docker, and
+	@# `build --output` is unavailable on remote Podman (Podman Machine).
+	@cid=$$($(CONTAINER_ENGINE) create $(CTRL_IMAGE)) || exit 1; \
+	size=$$($(CONTAINER_ENGINE) export $$cid | wc -c | tr -d ' '); \
+	$(CONTAINER_ENGINE) container rm $$cid >/dev/null; \
 	user=$$($(CONTAINER_ENGINE) image inspect --format '{{.Config.User}}' $(CTRL_IMAGE)); \
 	max=$$(( $(CTRL_IMAGE_MAX_MB) * 1000 * 1000 )); \
 	echo "kc-ctrl image: uncompressed rootfs $$size bytes (limit $$max), user $$user"; \
@@ -62,9 +63,14 @@ test-unit:
 test-race:
 	CGO_ENABLED=1 $(GO) test -race ./...
 
+# Real-runtime suites. The kc-ctrl image is built into the selected
+# runtime's own image store first (Podman Machine on macOS).
+E2E_TIMEOUT ?= 30m
 test-e2e: build
+	$(MAKE) build-ctrl-image CONTAINER_ENGINE=$(RUNTIME)
 	KUBE_COMPOSE_BIN=$(abspath $(BIN_DIR))/kube-compose KUBE_COMPOSE_RUNTIME=$(RUNTIME) \
-		$(GO) test -tags e2e -count=1 -v ./test/e2e/...
+		KUBE_COMPOSE_CTRL_IMAGE=$(CTRL_IMAGE) \
+		$(GO) test -tags e2e -count=1 -timeout $(E2E_TIMEOUT) -v ./test/e2e/...
 
 tidy:
 	$(GO) mod tidy
