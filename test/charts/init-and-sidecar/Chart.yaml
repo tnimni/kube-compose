@@ -1,0 +1,6 @@
+apiVersion: v2
+name: init-and-sidecar
+description: Fixture - sequential initContainers, shared emptyDir and a sidecar talking over localhost.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

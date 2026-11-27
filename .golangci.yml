@@ -1,0 +1,48 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - copyloopvar
+    - depguard
+    - errorlint
+    - gocritic
+    - gosec
+    - misspell
+    - nilerr
+    - noctx
+    - revive
+    - unconvert
+    - unparam
+  settings:
+    depguard:
+      rules:
+        forbidden:
+          deny:
+            - pkg: github.com/containers/podman/v5/pkg/bindings
+              desc: "use the pure-Go libpod REST client (AGENTS.md constraint 2)"
+            - pkg: github.com/docker/docker/client
+              desc: "use the pure-Go Docker Engine API client (AGENTS.md constraint 2)"
+            - pkg: helm.sh/helm/v3
+              desc: "use helm.sh/helm/v4 (AGENTS.md constraint 3)"
+    revive:
+      rules:
+        - name: exported
+        - name: package-comments
+  exclusions:
+    presets:
+      - std-error-handling
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/kube-compose/kube-compose

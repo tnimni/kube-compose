@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Values.name }}-content
+  labels:
+    {{- include "minimal-web.labels" . | nindent 4 }}
+data:
+  index.html: |
+    {{ .Values.greeting }}
+  healthz: "ok"

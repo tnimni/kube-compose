@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Values.name }}
+  labels:
+    app.kubernetes.io/name: {{ .Values.name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ .Values.name }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ .Values.name }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      initContainers:
+        # init-1 must run first: it creates the order file.
+        - name: init-1
+          image: {{ .Values.image }}
+          command: ["sh", "-c", "set -e; test ! -e /work/order; echo init-1 > /work/order"]
+          volumeMounts:
+            - name: work
+              mountPath: /work
+        # init-2 fails unless init-1 already completed successfully.
+        - name: init-2
+          image: {{ .Values.image }}
+          command: ["sh", "-c", "set -e; test \"$(cat /work/order)\" = init-1; echo init-2 >> /work/order"]
+          volumeMounts:
+            - name: work
+              mountPath: /work
+      containers:
+        - name: server
+          image: {{ .Values.image }}
+          command: ["httpd", "-f", "-v", "-p", "{{ .Values.containerPort }}", "-h", "/work"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.containerPort }}
+          volumeMounts:
+            - name: work
+              mountPath: /work
+        # The sidecar reaches the server only via the shared Pod network namespace.
+        - name: sidecar
+          image: {{ .Values.image }}
+          command:
+            - sh
+            - -c
+            - |
+              while true; do
+                if wget -q -O /work/sidecar-fetched http://localhost:{{ .Values.containerPort }}/order; then
+                  echo ok > /work/sidecar-status
+                else
+                  echo fail > /work/sidecar-status
+                fi
+                sleep 2
+              done
+          volumeMounts:
+            - name: work
+              mountPath: /work
+      volumes:
+        - name: work
+          emptyDir: {}

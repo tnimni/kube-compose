@@ -1,0 +1,26 @@
+# kc-ctrl management pod image: static Go binary on scratch, UID 65532.
+# Run with readOnlyRootFilesystem, CAP_DROP=ALL and no runtime socket mounts.
+
+ARG GO_VERSION=1.27
+FROM docker.io/library/golang:${GO_VERSION}-alpine AS build
+ARG VERSION=dev
+ARG COMMIT=unknown
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+COPY pkg ./pkg
+RUN CGO_ENABLED=0 go build -trimpath \
+      -ldflags "-s -w -X github.com/kube-compose/kube-compose/internal/version.Version=${VERSION} -X github.com/kube-compose/kube-compose/internal/version.Commit=${COMMIT}" \
+      -o /out/kc-ctrl ./cmd/kc-ctrl \
+ && mkdir -p /out/etc/kc-ctrl/config \
+ && echo 'nonroot:x:65532:65532:nonroot:/nonexistent:/sbin/nologin' > /out/etc/passwd \
+ && echo 'nonroot:x:65532:' > /out/etc/group
+
+FROM scratch
+COPY --from=build /out/etc/passwd /out/etc/group /etc/
+COPY --from=build --chown=65532:65532 /out/etc/kc-ctrl /etc/kc-ctrl
+COPY --from=build /out/kc-ctrl /kc-ctrl
+USER 65532:65532
+ENTRYPOINT ["/kc-ctrl"]

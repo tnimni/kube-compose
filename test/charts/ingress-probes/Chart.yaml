@@ -1,0 +1,6 @@
+apiVersion: v2
+name: ingress-probes
+description: Fixture - Deployment with startup/readiness/liveness probes + Ingress + pre-install hook Jobs.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

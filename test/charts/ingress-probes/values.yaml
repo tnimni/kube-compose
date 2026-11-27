@@ -1,0 +1,19 @@
+name: api
+replicas: 2
+image: docker.io/library/busybox:1.36.1
+containerPort: 8080
+# Changing appVersion triggers a rolling upgrade (served at "/").
+appVersion: v1
+# Seconds after start before /readyz exists, exercising startup -> readiness gating.
+readyDelaySeconds: 3
+service:
+  port: 80
+ingress:
+  host: api.localtest.me
+hooks:
+  enabled: true
+# Unsupported in kube-compose (graceful no-op); off by default.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 4

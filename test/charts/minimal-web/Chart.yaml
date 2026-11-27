@@ -1,0 +1,6 @@
+apiVersion: v2
+name: minimal-web
+description: Fixture - Deployment (2 replicas) + Service + ConfigMap + Secret.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: bad-rollout
+description: Fixture - value-togglable failing readiness probe for validating --atomic rollback.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

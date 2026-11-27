@@ -1,0 +1,5 @@
+name: db
+replicas: 2
+image: docker.io/library/busybox:1.36.1
+containerPort: 8080
+storage: 64Mi

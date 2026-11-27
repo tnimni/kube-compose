@@ -1,0 +1,8 @@
+name: web
+replicas: 2
+image: docker.io/library/busybox:1.36.1
+containerPort: 8080
+service:
+  port: 80
+greeting: "hello from minimal-web"
+apiToken: "s3cr3t-token"

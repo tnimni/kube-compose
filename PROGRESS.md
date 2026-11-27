@@ -4,15 +4,16 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 0 (`IN_PROGRESS`, blocked: Go toolchain missing)
+**Current phase:** 1 (`PENDING`)
 
 ## Checklist
 
-- [ ] **Phase 0: Repository bootstrap and fixture charts**
-  - Status: `IN_PROGRESS` (blocked, see Blockers)
+- [x] **Phase 0: Repository bootstrap and fixture charts**
+  - Status: `DONE`
   - Gate: `CGO_ENABLED=0 make build && make lint && ./bin/kube-compose --help`
   - Also verify: `bin/kube-compose` and `bin/kc-ctrl` are both static.
-  - Last commit: —
+  - Gate result (2026-11-27, macOS arm64, go1.27.4, golangci-lint 2.15.0): `CGO_ENABLED=0 make build` ok; `make lint` 0 issues; `./bin/kube-compose --help` exit 0; `make check-static` ok (host binaries report `CGO_ENABLED=0`; linux/amd64 + linux/arm64 builds are statically linked ELF). `go test -race ./...` passes.
+  - Last commit: PENDING_SHA
 
 - [ ] **Phase 1: Helm v4 renderer, K8s decoder and DAG planner**
   - Status: `PENDING`
@@ -60,8 +61,12 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 
 ## Blockers
 
-- 2026-11-27: `go` and `golangci-lint` were not found on `PATH`. Both are needed for the Phase 0 gate.
-  - Re-checked 2026-11-27 (autopilot run): still missing from `PATH`, `/usr/local/go`, `~/go/bin` and Homebrew. Fix: `brew install go golangci-lint`, then re-run Phase 0. No code written yet; stopping per AGENTS.md gate rule 4.
+- ~~2026-11-27: `go` and `golangci-lint` missing from `PATH`.~~ Resolved 2026-11-27: both installed via Homebrew.
 - Phase 6 on macOS: the `quadlet` generator is Linux-only, so the dry run needs a Linux host or the Podman Machine VM.
 
 ## Notes
+
+- Phase 0: module path is `github.com/kube-compose/kube-compose` (no git remote yet; change in one commit if a real path is chosen).
+- Phase 0: macOS cannot produce fully static executables (libSystem is always dynamic), so `make check-static` verifies `CGO_ENABLED=0` on the host binaries and static linking on Linux cross-builds, which is what ships in `Containerfile.ctrl`.
+- Phase 0: fixtures use only `docker.io/library/busybox:1.36.1` to keep E2E pulls small. Fixed object names (`web`, `app`, `db`, `api`, `bad`) match the DNS names PLAN.md §6 tests expect. `ingress-probes` declares hook Jobs out of weight order (`seed` 5 before `migrate` -5) for the Phase 1 sorting test, plus an HPA behind `autoscaling.enabled` for unsupported-resource tests. Phase 1 still needs a `lookup` fixture under its own testdata.
+- Phase 0: `make build-ctrl-image` and `make test-e2e` exist but are gated in Phases 3 and 4+. `test/e2e` has no tests yet.
