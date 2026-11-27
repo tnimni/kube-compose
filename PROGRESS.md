@@ -4,12 +4,12 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 0 (not started)
+**Current phase:** 0 (`IN_PROGRESS`, blocked: Go toolchain missing)
 
 ## Checklist
 
 - [ ] **Phase 0: Repository bootstrap and fixture charts**
-  - Status: `PENDING`
+  - Status: `IN_PROGRESS` (blocked, see Blockers)
   - Gate: `CGO_ENABLED=0 make build && make lint && ./bin/kube-compose --help`
   - Also verify: `bin/kube-compose` and `bin/kc-ctrl` are both static.
   - Last commit: —
@@ -61,6 +61,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 ## Blockers
 
 - 2026-11-27: `go` and `golangci-lint` were not found on `PATH`. Both are needed for the Phase 0 gate.
+  - Re-checked 2026-11-27 (autopilot run): still missing from `PATH`, `/usr/local/go`, `~/go/bin` and Homebrew. Fix: `brew install go golangci-lint`, then re-run Phase 0. No code written yet; stopping per AGENTS.md gate rule 4.
 - Phase 6 on macOS: the `quadlet` generator is Linux-only, so the dry run needs a Linux host or the Podman Machine VM.
 
 ## Notes
