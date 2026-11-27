@@ -34,7 +34,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
   - Gate: `go test -race ./internal/ctrl/... && make build-ctrl-image`
   - Also verify: integration test covers DNS resolution, unhealthy backend removal within 2 probe intervals, and live reload with zero dropped requests; image < 15 MB.
   - Gate result (2026-11-27, macOS arm64 and linux/arm64 in `golang:1.27`, go1.27.4, miekg/dns v1.1.73, fsnotify v1.10.1, Docker 29.5.2): `CGO_ENABLED=1 go test -race ./internal/ctrl/... && make build-ctrl-image` exit 0. `TestIntegration` (`internal/ctrl/ctrl_test.go`) starts kc-ctrl against mock backends and checks three things. (1) DNS resolves `svc.default.svc.cluster.local`, short names, SRV, and headless ready-only IPs, with loopback upstreams stripped. (2) After `/readyz` flips 200 to 503, the backend leaves L4 and L7 routing in about 1 probe interval (93 to 100 ms at a 100 ms interval; the limit asserted is 2 intervals), and headless DNS and `/status` follow. (3) An fsnotify-driven reload to generation 2 adds a Service, with L4, Ingress and DNS all serving it. Across that reload, about 3,100 requests (pooled and fresh connections, L4 and L7), 2 slow in-flight requests and a long-lived L4 connection had 0 failures. Image: 8.9 MB uncompressed rootfs (limit 15 MB), user `65532:65532`. A smoke run with `--read-only --cap-drop=ALL` passed `-healthcheck`. `go test -race ./...` ok; `make lint` 0 issues (also with `GOOS=linux`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
-  - Last commit: (this commit)
+  - Last commit: `a8f9550`
 
 - [ ] **Phase 4: Podman native driver**
   - Status: `PENDING`
