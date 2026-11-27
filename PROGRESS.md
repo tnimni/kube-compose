@@ -4,7 +4,7 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 3 (`PENDING`)
+**Current phase:** 4 (`PENDING`)
 
 ## Checklist
 
@@ -29,11 +29,12 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
   - Gate result (2026-11-27, macOS arm64 and linux/arm64 in `golang:1.27`, go1.27.4, go.etcd.io/bbolt v1.5.0): `go test -race ./internal/state/... ./internal/materializer/... ./internal/k8s/...` ok on both OSes. `TestConcurrentReadersNeverENOENT` (8 readers, continuous swaps, GC running) had 0 read errors (Linux: 573k reads / 347 swaps with the symlink layout). `TestSpecHashSecretMutation` and `TestHashPodTemplateReferences` cover Secret and ConfigMap mutation changing the hash. `TestVIPsStableAcrossUpgrades` covers VIPs kept across upgrade and reopen. `TestSecretsFailClosedOnDisk` and `TestRealFilesystemDetection` cover tmpfs enforcement (`/dev/shm` detected on Linux). `go test -race ./...` ok; `make lint` 0 issues (also with `GOOS=linux`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
   - Last commit: `004d824`
 
-- [ ] **Phase 3: `kc-ctrl` management pod**
-  - Status: `PENDING`
+- [x] **Phase 3: `kc-ctrl` management pod**
+  - Status: `DONE`
   - Gate: `go test -race ./internal/ctrl/... && make build-ctrl-image`
   - Also verify: integration test covers DNS resolution, unhealthy backend removal within 2 probe intervals, and live reload with zero dropped requests; image < 15 MB.
-  - Last commit: —
+  - Gate result (2026-11-27, macOS arm64 and linux/arm64 in `golang:1.27`, go1.27.4, miekg/dns v1.1.73, fsnotify v1.10.1, Docker 29.5.2): `CGO_ENABLED=1 go test -race ./internal/ctrl/... && make build-ctrl-image` exit 0. `TestIntegration` (`internal/ctrl/ctrl_test.go`) starts kc-ctrl against mock backends and checks three things. (1) DNS resolves `svc.default.svc.cluster.local`, short names, SRV, and headless ready-only IPs, with loopback upstreams stripped. (2) After `/readyz` flips 200 to 503, the backend leaves L4 and L7 routing in about 1 probe interval (93 to 100 ms at a 100 ms interval; the limit asserted is 2 intervals), and headless DNS and `/status` follow. (3) An fsnotify-driven reload to generation 2 adds a Service, with L4, Ingress and DNS all serving it. Across that reload, about 3,100 requests (pooled and fresh connections, L4 and L7), 2 slow in-flight requests and a long-lived L4 connection had 0 failures. Image: 8.9 MB uncompressed rootfs (limit 15 MB), user `65532:65532`. A smoke run with `--read-only --cap-drop=ALL` passed `-healthcheck`. `go test -race ./...` ok; `make lint` 0 issues (also with `GOOS=linux`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
+  - Last commit: (this commit)
 
 - [ ] **Phase 4: Podman native driver**
   - Status: `PENDING`
@@ -83,3 +84,9 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 - Phase 2: Secret files are capped at `0600` (owner-readable; `defaultMode: 0400` honored) in `0700` dirs. `DefaultSecretRoot` is `$XDG_RUNTIME_DIR/kube-compose`, falling back to `/run/user/$UID/kube-compose`, or `/run/kube-compose` as root. The tmpfs check runs before any secret byte is written. macOS has no tmpfs, so Secret volumes there fail closed without `--allow-disk-secrets`; Phase 4 must decide how Podman Machine gets Secrets (e.g. materialize inside the VM). SELinux `:z`/`:Z` relabeling is a bind-mount option and belongs to Phase 4.
 - Phase 2: projected volumes support only `configMap`/`secret` sources; a projection containing any Secret is treated as a Secret volume (tmpfs, 0600).
 - Phase 0: `make build-ctrl-image` and `make test-e2e` exist but are gated in Phases 3 and 4+. `test/e2e` has no tests yet.
+- Phase 3: kc-ctrl defaults are DNS `:53`, Ingress `:8080`/`:8443` and admin `:19090`, all flags. With UID 65532 and `CAP_DROP=ALL`, `:53` needs `net.ipv4.ip_unprivileged_port_start<=53` inside the pod netns (Podman `--sysctl` works per netns). Otherwise Phase 4 must pass `-dns-addr` with a high port and point Pod resolv.conf at it. Ingress bind failures do not stop kc-ctrl: they appear in `/status` `ingress.error` with the sysctl hint, while DNS and L4 keep serving.
+- Phase 3: reload keeps the fsnotify watch on the parent directory and also polls every 2s (`-poll-interval`), because inotify does not cross Podman Machine file sharing. Content is digested, so repeated events are no-ops. Invalid configs, and configs with a lower generation, are rejected and the active generation keeps serving; `/status` `config.lastError` shows why. An apply error such as a failed Service VIP bind is recorded as `applyWarning`. It is retried only when the next generation is applied, since unchanged content is never re-applied.
+- Phase 3: L4 balances round-robin per connection; L7 balances per request. When a dial fails, the request moves to the next ready endpoint and the rotation advances, so a dead endpoint's share is split evenly. Listeners that survive a reload are kept and only their backend set is swapped. A removed listener stops accepting at once and drains for `-drain-timeout` (30s).
+- Phase 3: an unprobed Pod counts as ready. A Pod with probes is ready only when every probed container has started and is ready. Pods are probed at their Pod IP through the bridge, so Phase 4 must put kc-ctrl on the project network. Liveness is not handled by kc-ctrl (runtime healthchecks, Phase 4).
+- Phase 3: `/status` on `adminAddr` reports generation, per-Pod and per-container probe state, ready endpoints per Service, listeners, Ingress and DNS. `/readyz` returns 200 once a config is loaded. `kc-ctrl -healthcheck` exists because the scratch image has no curl, so the runtime healthcheck runs it. The image includes CA roots for ACME and HTTPS probes. gRPC probes speak h2c through stdlib `http.Transport`, so gRPC is a test-only dependency.
+- Phase 3: `make build-ctrl-image` prefers a reachable podman, then a reachable docker. It measures the uncompressed rootfs (`build --output type=tar`), because containerd-backed Docker reports compressed size from `image inspect`. It also asserts the image user is `65532:65532`. Podman on this Mac has no machine, so the gate ran on Docker Desktop.

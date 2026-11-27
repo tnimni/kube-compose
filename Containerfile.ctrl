@@ -3,6 +3,7 @@
 
 ARG GO_VERSION=1.27
 FROM docker.io/library/golang:${GO_VERSION}-alpine AS build
+RUN apk add --no-cache ca-certificates
 ARG VERSION=dev
 ARG COMMIT=unknown
 WORKDIR /src
@@ -20,6 +21,8 @@ RUN CGO_ENABLED=0 go build -trimpath \
 
 FROM scratch
 COPY --from=build /out/etc/passwd /out/etc/group /etc/
+# CA roots for ACME (autocert) and HTTPS probes.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build --chown=65532:65532 /out/etc/kc-ctrl /etc/kc-ctrl
 COPY --from=build /out/kc-ctrl /kc-ctrl
 USER 65532:65532

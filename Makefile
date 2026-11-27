@@ -13,7 +13,11 @@ GOFLAGS_BIN := -trimpath -ldflags '$(LDFLAGS)'
 
 CTRL_IMAGE        ?= localhost/kube-compose/kc-ctrl:$(VERSION)
 CTRL_IMAGE_MAX_MB ?= 15
-CONTAINER_ENGINE  ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null)
+# Prefer a podman that can reach its service (e.g. a running Podman Machine),
+# then a reachable docker, then whichever binary exists so errors are explicit.
+CONTAINER_ENGINE  ?= $(shell { podman info >/dev/null 2>&1 && command -v podman; } || \
+                             { docker info >/dev/null 2>&1 && command -v docker; } || \
+                             command -v podman 2>/dev/null || command -v docker 2>/dev/null)
 
 RUNTIME ?= podman
 
@@ -36,10 +40,18 @@ build-ctrl-image:
 	$(CONTAINER_ENGINE) build -f Containerfile.ctrl \
 		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) \
 		-t $(CTRL_IMAGE) .
-	@size=$$($(CONTAINER_ENGINE) image inspect --format '{{.Size}}' $(CTRL_IMAGE)); \
+	@# Size limit applies to the uncompressed root filesystem (a cached
+	@# rebuild exported as a tar). image inspect .Size is the compressed
+	@# content size on containerd-backed Docker, so it is not used.
+	@size=$$($(CONTAINER_ENGINE) build -q -f Containerfile.ctrl \
+		--build-arg VERSION=$(VERSION) --build-arg COMMIT=$(COMMIT) \
+		--output type=tar,dest=- . | wc -c | tr -d ' '); \
+	user=$$($(CONTAINER_ENGINE) image inspect --format '{{.Config.User}}' $(CTRL_IMAGE)); \
 	max=$$(( $(CTRL_IMAGE_MAX_MB) * 1000 * 1000 )); \
-	echo "kc-ctrl image size: $$size bytes (limit $$max)"; \
-	test "$$size" -lt "$$max" || { echo "error: kc-ctrl image exceeds $(CTRL_IMAGE_MAX_MB) MB" >&2; exit 1; }
+	echo "kc-ctrl image: uncompressed rootfs $$size bytes (limit $$max), user $$user"; \
+	test "$${size:-0}" -gt 1000000 || { echo "error: could not measure kc-ctrl image size" >&2; exit 1; }; \
+	test "$$size" -lt "$$max" || { echo "error: kc-ctrl image exceeds $(CTRL_IMAGE_MAX_MB) MB" >&2; exit 1; }; \
+	test "$$user" = "65532:65532" || { echo "error: kc-ctrl image must run as 65532:65532" >&2; exit 1; }
 
 lint:
 	golangci-lint run ./...
