@@ -10,7 +10,19 @@ for bin in go golangci-lint make git python3 claude; do
   fi
 done
 
-# Keep macOS awake while sleeping for token resets
+if [[ ! -f PROGRESS.md ]]; then
+  echo "❌ PROGRESS.md not found in $(pwd). Run this script from the repository root."
+  exit 1
+fi
+
+# Fail fast ($0) if the working tree is already dirty before starting
+if [[ -n "$(git status --porcelain)" ]]; then
+  echo "❌ Working tree is dirty before starting. Commit or stash changes first:"
+  git status -s
+  exit 1
+fi
+
+# Keep macOS awake while waiting for token resets
 if command -v caffeinate >/dev/null 2>&1; then
   caffeinate -i -w "$$" &
 fi
@@ -18,8 +30,9 @@ fi
 MAX_PHASES=8
 MAX_TURNS_PER_PHASE=120
 MAX_RATE_LIMIT_RETRIES=10
-FALLBACK_WAIT_SECS=900       # 15 min fallback if resetsAt is missing
-RESET_BUFFER_SECS=60         # extra buffer past resetsAt
+POLL_INTERVAL_SECS=300       # check every 5 minutes for early manual reset
+RESET_BUFFER_SECS=60         # extra buffer past scheduled resetsAt
+WAKE_FILE="/tmp/autopilot-wake"
 MODEL="opus"                 # or "sonnet" for lower cost
 
 IFS= read -r -d '' PROMPT <<'EOF' || true
@@ -36,6 +49,25 @@ You are running autonomously on kube-compose.
 EOF
 
 RESUME_PROMPT="Your previous run stopped due to a rate limit. Continue right where you left off in this phase, finish any remaining deliverables and verification gates, update PROGRESS.md to DONE, and commit."
+
+next_phase_info() {
+  python3 - <<'PY'
+import re, sys
+
+current_phase = None
+with open("PROGRESS.md", encoding="utf-8") as f:
+    for line in f:
+        # Skip legend/header lines listing all three statuses
+        if "PENDING" in line and "IN_PROGRESS" in line and "DONE" in line:
+            continue
+        m = re.search(r"Phase\s+(\d+)", line, re.IGNORECASE) or re.match(r"^\|\s*(\d+)\s*\|", line.strip())
+        if m:
+            current_phase = m.group(1)
+        if re.search(r"\b(PENDING|IN_PROGRESS)\b", line):
+            print(f"{current_phase if current_phase is not None else 'unknown'}\t{line.strip()}")
+            sys.exit(0)
+PY
+}
 
 parse_run_log() {
   python3 - "$1" <<'PY'
@@ -88,19 +120,64 @@ with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 final_result_rl = True
 
 rate_limited = (not final_result_ok) and (final_result_rl or last_status_rejected)
-print(f"{1 if rate_limited else 0} {resets_at} {session_id}")
+print(f"{1 if rate_limited else 0} {resets_at} {1 if final_result_ok else 0} {session_id}")
 PY
 }
 
+sleep_or_wake() {
+  local secs="$1"
+  local end=$(( $(date +%s) + secs ))
+  while (( $(date +%s) < end )); do
+    if [[ -f "$WAKE_FILE" ]]; then
+      rm -f "$WAKE_FILE"
+      echo "⚡ Manual wake trigger ($WAKE_FILE) detected; checking token status now..."
+      return 0
+    fi
+    sleep 5
+  done
+}
+
+probe_claude_available() {
+  local probe_log rc probe_rl probe_resets probe_ok _
+  probe_log=$(mktemp "${TMPDIR:-/tmp}/autopilot-probe.XXXXXX")
+  rc=0
+
+  claude -p "Reply OK" \
+    --model "$MODEL" \
+    --max-turns 1 \
+    --tools "" \
+    --no-session-persistence \
+    --output-format stream-json \
+    --verbose </dev/null >"$probe_log" 2>&1 || rc=$?
+
+  read -r probe_rl probe_resets probe_ok _ < <(parse_run_log "$probe_log")
+  rm -f "$probe_log"
+
+  probe_rl="${probe_rl:-1}"
+  probe_resets="${probe_resets:-0}"
+  probe_ok="${probe_ok:-0}"
+
+  if (( rc == 0 )) && [[ "$probe_rl" == "0" && "$probe_ok" == "1" ]]; then
+    return 0
+  fi
+
+  if (( probe_resets > RESETS_AT )); then
+    RESETS_AT=$probe_resets
+    TARGET_WAKE=$(( RESETS_AT + RESET_BUFFER_SECS ))
+  fi
+  return 1
+}
+
 for ((i=0; i<MAX_PHASES; i++)); do
-  if ! grep -qE "PENDING|IN_PROGRESS" PROGRESS.md; then
+  PHASE_INFO=$(next_phase_info)
+  if [[ -z "$PHASE_INFO" ]]; then
     echo "✅ All phases marked DONE in PROGRESS.md."
     exit 0
   fi
 
-  NEXT_PHASE=$(grep -m1 -E "PENDING|IN_PROGRESS" PROGRESS.md)
+  IFS=$'\t' read -r PHASE_NUM NEXT_PHASE <<< "$PHASE_INFO"
   echo "============================================================"
-  echo "🚀 Starting phase run $((i+1)): $NEXT_PHASE"
+  echo "🚀 Starting Phase ${PHASE_NUM}: ${NEXT_PHASE}"
   echo "============================================================"
 
   SESSION_ID=""
@@ -108,7 +185,7 @@ for ((i=0; i<MAX_PHASES; i++)); do
 
   while true; do
     ATTEMPT=$((ATTEMPT + 1))
-    LOG_FILE=".autopilot-phase-${i}-attempt-${ATTEMPT}.jsonl"
+    LOG_FILE=".autopilot-phase-${PHASE_NUM}-attempt-${ATTEMPT}.jsonl"
     CLAUDE_RC=0
 
     if [[ -z "$SESSION_ID" ]]; then
@@ -136,20 +213,50 @@ for ((i=0; i<MAX_PHASES; i++)); do
 
     if [[ "$RATE_LIMITED" == "1" ]]; then
       if (( ATTEMPT >= MAX_RATE_LIMIT_RETRIES )); then
-        echo "❌ Hit rate limit $ATTEMPT times on the same phase. Exiting."
+        echo "❌ Hit rate limit $ATTEMPT times on Phase ${PHASE_NUM}. Exiting."
         exit 1
       fi
 
+      rm -f "$WAKE_FILE"
       NOW=$(date +%s)
       if (( RESETS_AT > NOW )); then
-        WAIT_SECS=$(( RESETS_AT - NOW + RESET_BUFFER_SECS ))
+        TARGET_WAKE=$(( RESETS_AT + RESET_BUFFER_SECS ))
+        WAKE_TIME=$(python3 -c "import datetime; print(datetime.datetime.fromtimestamp($TARGET_WAKE).strftime('%Y-%m-%d %H:%M:%S'))")
+        echo "⏳ Token budget hit. Scheduled reset: ${WAKE_TIME}. Checking every ${POLL_INTERVAL_SECS}s (or run 'touch ${WAKE_FILE}' to check now)..."
       else
-        WAIT_SECS=$FALLBACK_WAIT_SECS
+        TARGET_WAKE=0
+        echo "⏳ Token budget hit (no reset timestamp). Checking every ${POLL_INTERVAL_SECS}s (or run 'touch ${WAKE_FILE}' to check now)..."
       fi
 
-      WAKE_TIME=$(python3 -c "import datetime; print(datetime.datetime.fromtimestamp($NOW + $WAIT_SECS).strftime('%Y-%m-%d %H:%M:%S'))")
-      echo "⏳ Token budget hit. Sleeping ${WAIT_SECS}s until ${WAKE_TIME} (session: ${SESSION_ID:-new})..."
-      sleep "$WAIT_SECS"
+      while true; do
+        NOW=$(date +%s)
+        SLEEP_SECS=$POLL_INTERVAL_SECS
+
+        if (( TARGET_WAKE > 0 )); then
+          REMAINING=$(( TARGET_WAKE - NOW ))
+          if (( REMAINING <= 0 )); then
+            echo "⏰ Scheduled reset time reached. Resuming..."
+            break
+          fi
+          if (( REMAINING < SLEEP_SECS )); then
+            SLEEP_SECS=$REMAINING
+          fi
+        fi
+
+        sleep_or_wake "$SLEEP_SECS"
+
+        if (( TARGET_WAKE > 0 && $(date +%s) >= TARGET_WAKE )); then
+          echo "⏰ Scheduled reset time reached. Resuming..."
+          break
+        fi
+
+        echo "🔎 Probing Claude ($MODEL) for token availability..."
+        if probe_claude_available; then
+          echo "✅ Token budget is available again! Resuming early..."
+          break
+        fi
+        echo "⏳ Still rate-limited. Next check in ${POLL_INTERVAL_SECS}s..."
+      done
       continue
     fi
 
