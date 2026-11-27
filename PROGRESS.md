@@ -13,7 +13,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
   - Gate: `CGO_ENABLED=0 make build && make lint && ./bin/kube-compose --help`
   - Also verify: `bin/kube-compose` and `bin/kc-ctrl` are both static.
   - Gate result (2026-11-27, macOS arm64, go1.27.4, golangci-lint 2.15.0): `CGO_ENABLED=0 make build` ok; `make lint` 0 issues; `./bin/kube-compose --help` exit 0; `make check-static` ok (host binaries report `CGO_ENABLED=0`; linux/amd64 + linux/arm64 builds are statically linked ELF). `go test -race ./...` passes.
-  - Last commit: PENDING_SHA
+  - Last commit: `3704da8`
 
 - [ ] **Phase 1: Helm v4 renderer, K8s decoder and DAG planner**
   - Status: `PENDING`
