@@ -20,7 +20,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
   - Gate: `go test -race ./internal/helm/... ./internal/k8s/...`
   - Also verify: tests decode all 5 fixtures, assert exact DAG order and hook weight sorting, and `WARN` on `lookup`.
   - Gate result (2026-11-27, macOS arm64, go1.27.4, helm.sh/helm/v4 v4.3.2, k8s.io/api v0.37.3): `CGO_ENABLED=1 go test -race ./internal/helm/... ./internal/k8s/...` ok. `TestDecodeAllFixtures` decodes all 5 fixtures into typed objects. `TestFixturePlans` and `TestAllStagesPlanOrder` assert exact DAG layers. `TestHookParsingAndWeightOrder`, `TestHookWeightOrderInPlan` and `TestSortHooksTieBreak` cover weight sorting. `TestLintLookupWarns` covers the `WARN` on `lookup`. `go test -race ./...` ok; `make lint` 0 issues; `make check-static` ok; `./bin/kube-compose --help` exit 0.
-  - Last commit: (pending)
+  - Last commit: `a382622`
 
 - [ ] **Phase 2: State store, spec hashing and volume materializer**
   - Status: `PENDING`
