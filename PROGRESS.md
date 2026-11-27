@@ -27,7 +27,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
   - Gate: `go test -race ./internal/state/... ./internal/materializer/... ./internal/k8s/...`
   - Also verify: no `ENOENT` for concurrent readers during symlink swaps; Secret mutation changes the spec hash; VIPs stable across upgrades.
   - Gate result (2026-11-27, macOS arm64 and linux/arm64 in `golang:1.27`, go1.27.4, go.etcd.io/bbolt v1.5.0): `go test -race ./internal/state/... ./internal/materializer/... ./internal/k8s/...` ok on both OSes. `TestConcurrentReadersNeverENOENT` (8 readers, continuous swaps, GC running) had 0 read errors (Linux: 573k reads / 347 swaps with the symlink layout). `TestSpecHashSecretMutation` and `TestHashPodTemplateReferences` cover Secret and ConfigMap mutation changing the hash. `TestVIPsStableAcrossUpgrades` covers VIPs kept across upgrade and reopen. `TestSecretsFailClosedOnDisk` and `TestRealFilesystemDetection` cover tmpfs enforcement (`/dev/shm` detected on Linux). `go test -race ./...` ok; `make lint` 0 issues (also with `GOOS=linux`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
-  - Last commit: (pending)
+  - Last commit: `004d824`
 
 - [ ] **Phase 3: `kc-ctrl` management pod**
   - Status: `PENDING`
