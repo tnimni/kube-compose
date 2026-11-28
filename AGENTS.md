@@ -68,6 +68,7 @@ The Makefile is created in Phase 0 and must provide these targets.
 ```bash
 CGO_ENABLED=0 make build          # static bin/kube-compose and bin/kc-ctrl
 make build-ctrl-image             # Containerfile.ctrl: scratch, UID 65532, < 15 MB
+make push-ctrl-image              # publish CTRL_VERSION for amd64 + arm64 (needs a registry login)
 make lint                         # golangci-lint, config in .golangci.yml
 make test-unit                    # unit tests
 make test-e2e                     # real rootless Podman / Docker suites

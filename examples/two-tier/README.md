@@ -18,11 +18,12 @@ Run every command from the repository root.
 ## Deploy
 
 ```bash
-make demo-install   # build binaries and kc-ctrl image, package, install
+make demo-install   # build binaries, package, install
 make demo-test    # one request; fails unless both directions work
 ./bin/kube-compose doctor
 ```
 
+Add `LOCAL_CTRL=1` to build `kc-ctrl` from this checkout instead of pulling it.
 `doctor` warns about tmpfs on macOS. This chart has no Secrets, so that is fine.
 
 ## Manual tests

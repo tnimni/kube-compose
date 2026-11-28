@@ -20,7 +20,7 @@ From the repository root, with Podman Machine running (needs `helm` for
 packaging):
 
 ```bash
-make shop-install   # build images, package the chart, install
+make shop-install   # build the backend image, package the chart, install
 make shop-test    # read, write and delete a row through the frontend
 open http://localhost:18082/
 ```
@@ -28,7 +28,8 @@ open http://localhost:18082/
 Use another port with `SHOP_HTTP_PORT=<port>` on both commands. `make
 shop-install` passes the image tag with `--set-string`, so repeat your own
 values in `SHOP_ARGS`. For Docker, add
-`RUNTIME=docker` (not tested with this chart).
+`RUNTIME=docker` (not tested with this chart). Add `LOCAL_CTRL=1` to build
+`kc-ctrl` from this checkout instead of pulling it.
 
 ## API
 

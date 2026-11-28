@@ -13,14 +13,32 @@ You need Go, `make`, and either rootless Podman or Docker 26+. On macOS, start
 the Podman Machine (`podman machine start`) or Docker Desktop first.
 
 ```bash
-make build                                      # bin/kube-compose
-make build-ctrl-image CONTAINER_ENGINE=podman   # or docker
+make build                       # bin/kube-compose
 export PATH="$PWD/bin:$PATH"
-kube-compose doctor                             # or: doctor --runtime docker
+kube-compose doctor              # or: doctor --runtime docker
 ```
 
-The binary expects a `kc-ctrl` image tagged with its own version. Run both
-`make` commands again after the checkout changes.
+## The kc-ctrl image
+
+The first install pulls `docker.io/tnimni/kc-ctrl:0.0.1-beta` from Docker Hub
+(`linux/amd64` and `linux/arm64`). No login is needed.
+
+To run your own build instead, for example offline or after changing
+`kc-ctrl`:
+
+```bash
+make build-ctrl-image CONTAINER_ENGINE=podman   # prints the image name
+kube-compose install myapp ./mychart --ctrl-image localhost/kube-compose/kc-ctrl:<version>
+```
+
+Pass `--ctrl-image` on every `upgrade` and `rollback` too, or set
+`export KUBE_COMPOSE_CTRL_IMAGE=<image>`; otherwise the release returns to the
+published image. The example `make` targets build and use a local image with
+`LOCAL_CTRL=1`.
+
+To publish a new version, raise `CTRL_VERSION` in the `Makefile` and
+`CtrlImage` in `internal/version`, log in with `podman login docker.io`, then run
+`make push-ctrl-image`.
 
 ## Quick start
 
@@ -193,7 +211,8 @@ or `deploy`, not both.
 | Symptom | Fix |
 | :--- | :--- |
 | `no Podman API socket found` | `podman machine start`, or `systemctl --user start podman.socket` |
-| `doctor` reports the `kc-ctrl` image missing | `make build-ctrl-image CONTAINER_ENGINE=<runtime>` |
+| `doctor` reports a `localhost/` `kc-ctrl` image missing | `make build-ctrl-image CONTAINER_ENGINE=<runtime>` |
+| pulling `kc-ctrl` fails | check network access to Docker Hub, or build it locally |
 | `localhost` refuses the connection | pass `--ingress-http-port`; check `status` |
 | `cannot re-use a name that is still in use` | use `upgrade`, or `uninstall` first |
 | `has no deployed releases` | use `install`, or `upgrade --install` |
@@ -224,7 +243,7 @@ Run every command in this section from the repository root.
 ### Deploy
 
 ```bash
-make demo-install   # build binaries and kc-ctrl image, package, install
+make demo-install   # build binaries, package, install
 make demo-test    # one request; fails unless both directions work
 ./bin/kube-compose doctor
 ```

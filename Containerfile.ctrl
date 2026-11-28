@@ -2,7 +2,11 @@
 # Run with readOnlyRootFilesystem, CAP_DROP=ALL and no runtime socket mounts.
 
 ARG GO_VERSION=1.27
-FROM docker.io/library/golang:${GO_VERSION}-alpine AS build
+# The build stage runs on the build machine and cross-compiles for the
+# target platform, so multi-platform images need no emulation.
+FROM --platform=$BUILDPLATFORM docker.io/library/golang:${GO_VERSION}-alpine AS build
+ARG TARGETOS
+ARG TARGETARCH
 RUN apk add --no-cache ca-certificates
 ARG VERSION=dev
 ARG COMMIT=unknown
@@ -12,7 +16,7 @@ RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 COPY pkg ./pkg
-RUN CGO_ENABLED=0 go build -trimpath \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath \
       -ldflags "-s -w -X github.com/kube-compose/kube-compose/internal/version.Version=${VERSION} -X github.com/kube-compose/kube-compose/internal/version.Commit=${COMMIT}" \
       -o /out/kc-ctrl ./cmd/kc-ctrl \
  && mkdir -p /out/etc/kc-ctrl/config \

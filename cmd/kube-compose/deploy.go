@@ -109,7 +109,7 @@ Values are reused as by upgrade. Remove the release with "uninstall".`,
 	fs.BoolVar(&sf.start, "start", false, "start the release's Pods and restart those whose units changed")
 	fs.StringVar(&sf.podmanPath, "podman", quadlet.DefaultPodmanPath, "podman binary used by initContainer commands")
 	fs.StringVar(&sf.socket, "socket", "", "Podman API socket used to detect host capabilities (optional)")
-	fs.StringVar(&sf.ctrlImage, "ctrl-image", envOr("KUBE_COMPOSE_CTRL_IMAGE", defaultCtrlImage()), "kc-ctrl image")
+	fs.StringVar(&sf.ctrlImage, "ctrl-image", envOr("KUBE_COMPOSE_CTRL_IMAGE", defaultCtrlImage()), ctrlImageUsage)
 	fs.BoolVar(&sf.allowDiskSecrets, "allow-disk-secrets", false, "allow Secret files on a non-tmpfs filesystem")
 	fs.StringVar(&sf.secretDir, "secret-dir", "", "directory for Secret files (default: tmpfs under $XDG_RUNTIME_DIR or /run)")
 	fs.BoolVar(&sf.strict, "strict", false, "fail if the chart uses unsupported resources or fields")

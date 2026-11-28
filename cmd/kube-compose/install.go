@@ -42,7 +42,7 @@ type runtimeFlags struct {
 func (f *runtimeFlags) register(fs *pflag.FlagSet) {
 	fs.StringVar(&f.runtime, "runtime", envOr("KUBE_COMPOSE_RUNTIME", "podman"), "container runtime: podman or docker (env KUBE_COMPOSE_RUNTIME)")
 	fs.StringVar(&f.socket, "socket", "", "runtime API socket (default: auto-detect, honoring CONTAINER_HOST for podman and DOCKER_HOST for docker)")
-	fs.StringVar(&f.ctrlImage, "ctrl-image", envOr("KUBE_COMPOSE_CTRL_IMAGE", defaultCtrlImage()), "kc-ctrl image")
+	fs.StringVar(&f.ctrlImage, "ctrl-image", envOr("KUBE_COMPOSE_CTRL_IMAGE", defaultCtrlImage()), ctrlImageUsage)
 	fs.BoolVar(&f.allowDiskSecrets, "allow-disk-secrets", false, "allow Secret volumes on a non-tmpfs filesystem")
 	fs.StringVar(&f.secretDir, "secret-dir", "", "directory for Secret volumes (default: tmpfs under $XDG_RUNTIME_DIR)")
 	fs.DurationVar(&f.timeout, "timeout", 5*time.Minute, "timeout for each readiness wait")
@@ -57,7 +57,11 @@ func envOr(k, def string) string {
 	return def
 }
 
-func defaultCtrlImage() string { return "localhost/kube-compose/kc-ctrl:" + version.Version }
+func defaultCtrlImage() string { return version.CtrlImage }
+
+// ctrlImageUsage describes --ctrl-image.
+const ctrlImageUsage = "kc-ctrl image; pulled if the runtime does not have it, " +
+	"or name a locally built one (env KUBE_COMPOSE_CTRL_IMAGE)"
 
 // dataDirEnv relocates the data directory (state database, ConfigMap
 // volumes, kc-ctrl configuration).

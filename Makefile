@@ -8,7 +8,15 @@ BIN_DIR     ?= bin
 VERSION     ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT      ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 PKG         := github.com/kube-compose/kube-compose
-LDFLAGS     := -s -w -X $(PKG)/internal/version.Version=$(VERSION) -X $(PKG)/internal/version.Commit=$(COMMIT)
+# The published kc-ctrl image that kube-compose pulls by default. Keep
+# CTRL_VERSION and CTRL_REPOSITORY in step with internal/version.
+CTRL_VERSION       ?= 0.0.1-beta
+CTRL_REPOSITORY    ?= docker.io/tnimni/kc-ctrl
+CTRL_RELEASE_IMAGE  = $(CTRL_REPOSITORY):$(CTRL_VERSION)
+CTRL_PLATFORMS     ?= linux/amd64,linux/arm64
+
+LDFLAGS      = -s -w -X $(PKG)/internal/version.Version=$(VERSION) -X $(PKG)/internal/version.Commit=$(COMMIT) \
+	-X $(PKG)/internal/version.CtrlImage=$(CTRL_RELEASE_IMAGE)
 GOFLAGS_BIN := -trimpath -ldflags '$(LDFLAGS)'
 
 CTRL_IMAGE        ?= localhost/kube-compose/kc-ctrl:$(VERSION)
@@ -20,6 +28,10 @@ CONTAINER_ENGINE  ?= $(shell { podman info >/dev/null 2>&1 && command -v podman;
                              command -v podman 2>/dev/null || command -v docker 2>/dev/null)
 
 RUNTIME ?= podman
+
+# LOCAL_CTRL=1 makes the demo-install and shop-install targets build kc-ctrl
+# from this checkout instead of pulling the published image.
+LOCAL_CTRL ?=
 
 # Example release deployed by the demo-* targets.
 DIST_DIR       ?= dist
@@ -39,7 +51,7 @@ SHOP_REPOSITORY := localhost/kube-compose-examples/shop-backend
 SHOP_TAG         = $(shell cat $(SHOP_CHART)/backend/app.py $(SHOP_CHART)/backend/Containerfile | git hash-object --stdin | cut -c1-12)
 SHOP_PACKAGE     = $(DIST_DIR)/$(notdir $(SHOP_CHART))-$(shell awk '/^version:/{print $$2}' $(SHOP_CHART)/Chart.yaml).tgz
 
-.PHONY: all build check-static build-ctrl-image lint test-unit test-race test-quadlet test-e2e \
+.PHONY: all build check-static build-ctrl-image build-ctrl-release push-ctrl-image lint test-unit test-race test-quadlet test-e2e \
 	demo-package demo-install demo-test demo-uninstall \
 	shop-image shop-install shop-test shop-uninstall tidy clean
 
@@ -73,6 +85,27 @@ build-ctrl-image:
 	test "$${size:-0}" -gt 1000000 || { echo "error: could not measure kc-ctrl image size" >&2; exit 1; }; \
 	test "$$size" -lt "$$max" || { echo "error: kc-ctrl image exceeds $(CTRL_IMAGE_MAX_MB) MB" >&2; exit 1; }; \
 	test "$$user" = "65532:65532" || { echo "error: kc-ctrl image must run as 65532:65532" >&2; exit 1; }
+	@echo "use it with: kube-compose install RELEASE CHART --ctrl-image $(CTRL_IMAGE)"
+
+RELEASE_BUILD_ARGS = -f Containerfile.ctrl --platform $(CTRL_PLATFORMS) \
+	--build-arg VERSION=$(CTRL_VERSION) --build-arg COMMIT=$(COMMIT)
+
+# Builds the release image for every platform into the local Podman store.
+# (Docker builds and pushes in one step, in push-ctrl-image.)
+build-ctrl-release:
+	-@$(CONTAINER_ENGINE) manifest rm $(CTRL_RELEASE_IMAGE) >/dev/null 2>&1
+	$(CONTAINER_ENGINE) build $(RELEASE_BUILD_ARGS) --manifest $(CTRL_RELEASE_IMAGE) .
+
+# Publishes the release image. Log in first: `podman login docker.io` or
+# `docker login`. Published tags should not be reused: raise CTRL_VERSION.
+push-ctrl-image:
+	@test -n "$(CONTAINER_ENGINE)" || { echo "error: podman or docker is required" >&2; exit 1; }
+ifeq ($(notdir $(CONTAINER_ENGINE)),docker)
+	$(CONTAINER_ENGINE) buildx build $(RELEASE_BUILD_ARGS) -t $(CTRL_RELEASE_IMAGE) --push .
+else
+	$(MAKE) build-ctrl-release CONTAINER_ENGINE=$(CONTAINER_ENGINE)
+	$(CONTAINER_ENGINE) manifest push --all $(CTRL_RELEASE_IMAGE) docker://$(CTRL_RELEASE_IMAGE)
+endif
 
 lint:
 	golangci-lint run ./...
@@ -110,13 +143,12 @@ demo-package: build
 	@mkdir -p $(DIST_DIR)
 	helm package $(DEMO_CHART) -d $(DIST_DIR)
 
-# Builds the binaries and the kc-ctrl image, then installs or upgrades the
-# packaged chart. Extra `upgrade` flags go in DEMO_ARGS; without value
+# Builds the binaries, then installs or upgrades the packaged chart. Extra `upgrade` flags go in DEMO_ARGS; without value
 # flags the previous values are reused, as with Helm.
 demo-install: demo-package
-	$(MAKE) build-ctrl-image CONTAINER_ENGINE=$(RUNTIME)
+	$(if $(LOCAL_CTRL),$(MAKE) build-ctrl-image CONTAINER_ENGINE=$(RUNTIME))
 	$(BIN_DIR)/kube-compose upgrade --install $(DEMO_RELEASE) $(DEMO_PACKAGE) \
-		--runtime $(RUNTIME) --ctrl-image $(CTRL_IMAGE) \
+		--runtime $(RUNTIME) $(if $(LOCAL_CTRL),--ctrl-image $(CTRL_IMAGE)) \
 		--ingress-http-port $(DEMO_HTTP_PORT) --wait $(DEMO_ARGS)
 
 # One request through the Ingress; passes only if the frontend reached the
@@ -138,12 +170,12 @@ shop-image:
 # Builds everything, packages the chart and deploys (or upgrades) it. The
 # database volume survives upgrades and shop-uninstall.
 shop-install: build shop-image
-	$(MAKE) build-ctrl-image CONTAINER_ENGINE=$(RUNTIME)
+	$(if $(LOCAL_CTRL),$(MAKE) build-ctrl-image CONTAINER_ENGINE=$(RUNTIME))
 	$(BIN_DIR)/kube-compose lint $(SHOP_CHART) --strict
 	@mkdir -p $(DIST_DIR)
 	helm package $(SHOP_CHART) -d $(DIST_DIR)
 	$(BIN_DIR)/kube-compose upgrade --install $(SHOP_RELEASE) $(SHOP_PACKAGE) \
-		--runtime $(RUNTIME) --ctrl-image $(CTRL_IMAGE) \
+		--runtime $(RUNTIME) $(if $(LOCAL_CTRL),--ctrl-image $(CTRL_IMAGE)) \
 		--set-string backend.image.tag=$(SHOP_TAG) \
 		--ingress-http-port $(SHOP_HTTP_PORT) --wait $(SHOP_ARGS)
 

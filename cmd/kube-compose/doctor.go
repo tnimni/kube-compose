@@ -183,7 +183,7 @@ func runDoctor(ctx context.Context, env doctorEnv) []doctorCheck {
 			add(doctorCheck{Name: "kc-ctrl image", Status: checkFail, Detail: env.ctrlImage + " is not in the " + caps.RuntimeName + " image store",
 				Hint: "make build-ctrl-image CONTAINER_ENGINE=" + caps.RuntimeName + ", or pass --ctrl-image <registry image>"})
 		default:
-			add(doctorCheck{Name: "kc-ctrl image", Status: checkInfo, Detail: env.ctrlImage + " is pulled on the first up"})
+			add(doctorCheck{Name: "kc-ctrl image", Status: checkInfo, Detail: env.ctrlImage + " is pulled on the first install"})
 		}
 	}
 	return append(out, hostChecks(env)...)
