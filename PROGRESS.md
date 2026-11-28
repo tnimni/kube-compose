@@ -4,7 +4,7 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 5 (`PENDING`)
+**Current phase:** 5 (`IN_PROGRESS`)
 
 ## Checklist
 
@@ -51,7 +51,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
   - Last commit: `78c7341`
 
 - [ ] **Phase 5: Reconciler, hooks, zero-downtime rollouts and CLI UX**
-  - Status: `PENDING`
+  - Status: `IN_PROGRESS`
   - Gate: `make test-e2e` †
   - Also verify: `ingress-probes` upgrade at 10 req/s has 0 HTTP 5xx; `bad-rollout --atomic` returns to revision 1 with healthy traffic.
   - Last commit: —

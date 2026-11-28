@@ -124,6 +124,9 @@ func (p *Plan) IDs() []string {
 type PlanOptions struct {
 	// Upgrade selects pre-/post-upgrade hooks instead of pre-/post-install.
 	Upgrade bool
+	// Rollback selects pre-/post-rollback hooks (takes precedence over
+	// Upgrade).
+	Rollback bool
 }
 
 // BuildPlan computes the DAG for rel and orders it topologically:
@@ -133,6 +136,9 @@ func BuildPlan(rel *Release, opts PlanOptions) (*Plan, error) {
 	preEvent, postEvent := helm.HookPreInstall, helm.HookPostInstall
 	if opts.Upgrade {
 		preEvent, postEvent = helm.HookPreUpgrade, helm.HookPostUpgrade
+	}
+	if opts.Rollback {
+		preEvent, postEvent = helm.HookPreRollback, helm.HookPostRollback
 	}
 
 	p := &Plan{}

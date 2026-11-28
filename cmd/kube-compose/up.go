@@ -78,6 +78,8 @@ type deployFlags struct {
 	serviceCIDR string
 	devMounts   []string
 	strict      bool
+	ingressHTTP int32
+	ingressTLS  int32
 }
 
 func (f *deployFlags) register(fs *pflag.FlagSet) {
@@ -86,14 +88,42 @@ func (f *deployFlags) register(fs *pflag.FlagSet) {
 	fs.StringVar(&f.serviceCIDR, "service-cidr", state.DefaultServiceCIDR, "Service virtual IP CIDR (route mode)")
 	fs.StringArrayVar(&f.devMounts, "dev-mount", nil, "bind a host path into a container: <workload>/<container>=<host>:<dest> (repeatable)")
 	fs.BoolVar(&f.strict, "strict", false, "fail if the chart uses unsupported resources or fields")
+	f.registerIngress(fs)
+}
+
+func (f *deployFlags) registerIngress(fs *pflag.FlagSet) {
+	fs.Int32Var(&f.ingressHTTP, "ingress-http-port", 0, "publish kc-ctrl's HTTP Ingress on this host port (0 = not published)")
+	fs.Int32Var(&f.ingressTLS, "ingress-https-port", 0, "publish kc-ctrl's HTTPS Ingress on this host port (0 = not published)")
+}
+
+// openDriver connects to the selected runtime.
+func (f *runtimeFlags) openDriver() (*podman.Driver, error) {
+	if f.runtime != "podman" {
+		return nil, fmt.Errorf("--runtime %q is not supported yet (available: podman)", f.runtime)
+	}
+	return podman.New(podman.Options{Socket: f.socket, Logger: slog.Default()})
+}
+
+// openStore opens the release state database.
+func openStore() (*state.Store, error) {
+	dbPath, err := state.DefaultPath()
+	if err != nil {
+		return nil, err
+	}
+	return state.Open(dbPath, state.Options{})
+}
+
+// deployerOption adjusts reconcile.Options.
+type deployerOption func(*reconcile.Options)
+
+// withInheritIngress keeps the running kc-ctrl's Ingress host ports.
+func withInheritIngress() deployerOption {
+	return func(o *reconcile.Options) { o.InheritIngressPorts = true }
 }
 
 // newDeployer builds a Deployer for the selected runtime.
-func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer) (*reconcile.Deployer, error) {
-	if rf.runtime != "podman" {
-		return nil, fmt.Errorf("--runtime %q is not supported yet (available: podman)", rf.runtime)
-	}
-	drv, err := podman.New(podman.Options{Socket: rf.socket, Logger: slog.Default()})
+func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer, extra ...deployerOption) (*reconcile.Deployer, error) {
+	drv, err := rf.openDriver()
 	if err != nil {
 		return nil, err
 	}
@@ -107,11 +137,7 @@ func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer) (*reconcile.D
 	if err != nil {
 		return nil, err
 	}
-	dbPath, err := state.DefaultPath()
-	if err != nil {
-		return nil, err
-	}
-	store, err := state.Open(dbPath, state.Options{})
+	store, err := openStore()
 	if err != nil {
 		return nil, err
 	}
@@ -120,6 +146,9 @@ func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer) (*reconcile.D
 		CtrlConfigRoot: filepath.Join(data, "ctrl"), Timeout: rf.timeout, Logger: slog.Default(), Out: out,
 	}
 	if df != nil {
+		opts.IngressHTTPPort, opts.IngressHTTPSPort = df.ingressHTTP, df.ingressTLS
+	}
+	if df != nil && df.vipMode != "" {
 		opts.VIPMode = reconcile.VIPMode(df.vipMode)
 		switch opts.VIPMode {
 		case reconcile.VIPModeAuto, reconcile.VIPModeRoute, reconcile.VIPModeSecondary:
@@ -137,16 +166,15 @@ func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer) (*reconcile.D
 			opts.DevMounts = append(opts.DevMounts, dm)
 		}
 	}
+	for _, fn := range extra {
+		fn(&opts)
+	}
 	return reconcile.New(opts)
 }
 
 // releaseDeployed reports whether release has a deployed revision.
 func releaseDeployed(release string) bool {
-	p, err := state.DefaultPath()
-	if err != nil {
-		return false
-	}
-	s, err := state.Open(p, state.Options{})
+	s, err := openStore()
 	if err != nil {
 		return false
 	}
@@ -154,11 +182,18 @@ func releaseDeployed(release string) bool {
 	return err == nil
 }
 
+// upFlags are the rollout options of `up`.
+type upFlags struct {
+	atomic bool
+	wait   bool
+}
+
 func newUpCmd() *cobra.Command {
 	var (
 		cf chartFlags
 		rf runtimeFlags
 		df deployFlags
+		uf upFlags
 	)
 	cmd := &cobra.Command{
 		Use:   "up <chart>",
@@ -166,32 +201,56 @@ func newUpCmd() *cobra.Command {
 		Long: `Render a chart and run it: a project bridge network, the kc-ctrl management
 Pod (Service DNS, Service IPs, Ingress, probes), PVC volumes, Helm hooks and
 every Deployment, StatefulSet, DaemonSet and Pod. initContainers run in order
-before the main containers; StatefulSet Pods start in ordinal order.`,
+before the main containers; StatefulSet Pods start in ordinal order.
+
+Running an existing release again upgrades it. Changed Deployments roll
+out without downtime: up to maxSurge new Pods start, kc-ctrl must report
+them past their startup and readiness probes, then Service and Ingress
+endpoints move to them and the old Pods are drained and sent SIGTERM
+(terminationGracePeriodSeconds). pre-/post-install and -upgrade hooks run
+in weight order and honor helm.sh/hook-delete-policy.
+
+With --atomic a failed upgrade (probe timeout, hook failure) is rolled back
+to the previous revision, and a failed install is uninstalled.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runUp(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], &cf, &rf, &df)
+			return runUp(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], &cf, &rf, &df, &uf)
 		},
 	}
 	cf.register(cmd.Flags())
 	rf.register(cmd.Flags())
 	df.register(cmd.Flags())
+	cmd.Flags().BoolVar(&uf.atomic, "atomic", false, "roll back (or uninstall) automatically if the release fails; implies --wait")
+	cmd.Flags().BoolVar(&uf.wait, "wait", false, "wait until every Pod is Ready (bounded by --timeout)")
 	return cmd
 }
 
-func runUp(ctx context.Context, out, errOut io.Writer, ref string, cf *chartFlags, rf *runtimeFlags, df *deployFlags) error {
+// prepared is a chart rendered and planned for apply.
+type prepared struct {
+	l       *loaded
+	plan    *k8s.Plan
+	upgrade bool
+}
+
+// prepare renders a chart (as an upgrade when the release is deployed),
+// plans it and prints lint findings.
+func prepare(ctx context.Context, errOut io.Writer, ref string, cf *chartFlags, strict bool) (*prepared, error) {
 	l, err := cf.load(ctx, ref, errOut)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if !cf.upgrade && releaseDeployed(l.rendered.ReleaseName) {
-		cf.upgrade = true
-		if l, err = cf.load(ctx, ref, errOut); err != nil {
-			return err
+	upgrade := cf.upgrade
+	if !upgrade && releaseDeployed(l.rendered.ReleaseName) {
+		upgrade = true
+		c := *cf
+		c.upgrade = true
+		if l, err = c.load(ctx, ref, errOut); err != nil {
+			return nil, err
 		}
 	}
-	plan, err := k8s.BuildPlan(l.release, k8s.PlanOptions{Upgrade: cf.upgrade})
+	plan, err := k8s.BuildPlan(l.release, k8s.PlanOptions{Upgrade: upgrade})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	report := k8s.Lint(l.release, plan)
 	for _, d := range report.Diagnostics {
@@ -199,14 +258,25 @@ func runUp(ctx context.Context, out, errOut io.Writer, ref string, cf *chartFlag
 			fmt.Fprintln(errOut, d.String())
 		}
 	}
-	if err := report.Err(df.strict); err != nil {
+	if err := report.Err(strict); err != nil {
+		return nil, err
+	}
+	return &prepared{l: l, plan: plan, upgrade: upgrade}, nil
+}
+
+func runUp(ctx context.Context, out, errOut io.Writer, ref string, cf *chartFlags, rf *runtimeFlags, df *deployFlags, uf *upFlags) error {
+	p, err := prepare(ctx, errOut, ref, cf, df.strict)
+	if err != nil {
 		return err
 	}
+	l := p.l
 	dep, err := newDeployer(rf, df, out)
 	if err != nil {
 		return err
 	}
-	res, err := dep.Up(ctx, &reconcile.Input{Rendered: l.rendered, Release: l.release, Plan: plan, Upgrade: cf.upgrade})
+	res, err := dep.Up(ctx, &reconcile.Input{
+		Rendered: l.rendered, Release: l.release, Plan: p.plan, Upgrade: p.upgrade, Atomic: uf.atomic, Wait: uf.wait,
+	})
 	if errors.Is(err, materializer.ErrSecretsOnDisk) {
 		return fmt.Errorf("%w\nhint: Secret volumes need a tmpfs directory (--secret-dir); pass --allow-disk-secrets to accept disk storage", err)
 	}
@@ -215,6 +285,9 @@ func runUp(ctx context.Context, out, errOut io.Writer, ref string, cf *chartFlag
 	}
 	fmt.Fprintf(out, "release %s revision %d deployed: %d pods, kc-ctrl %s\n",
 		l.release.Name, res.Revision, len(res.Pods), res.Layout.CtrlIP)
+	if df.ingressHTTP > 0 || df.ingressTLS > 0 {
+		fmt.Fprintf(out, "ingress published on host ports http=%d https=%d\n", df.ingressHTTP, df.ingressTLS)
+	}
 	return nil
 }
 

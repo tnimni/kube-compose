@@ -19,6 +19,9 @@ type RunningPod struct {
 	Instance *PodInstance
 	ID       string
 	IP       string
+	// Pending Pods are probed by kc-ctrl but are not Service endpoints
+	// yet (rollout surge Pods awaiting readiness).
+	Pending bool
 }
 
 // CtrlInput is everything needed to render kc-ctrl's configuration.
@@ -89,7 +92,7 @@ func BuildCtrlConfig(in *CtrlInput) *ctrlv1.Config {
 			sc.Ports = append(sc.Ports, port)
 		}
 		for _, p := range selected {
-			if p.IP == "" {
+			if p.IP == "" || p.Pending {
 				continue
 			}
 			sc.Endpoints = append(sc.Endpoints, ctrlv1.Endpoint{PodID: p.ID, PodIP: p.IP, PodName: p.Instance.PodName})

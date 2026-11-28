@@ -12,12 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
-	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/kube-compose/kube-compose/internal/ctrl/status"
@@ -58,9 +57,22 @@ type Options struct {
 	ServiceCIDR    netip.Prefix
 	SubnetPool     netip.Prefix
 	DevMounts      []DevMount
-	// Timeout bounds each wait (kc-ctrl ready, StatefulSet ordinals).
+	// IngressHTTPPort and IngressHTTPSPort publish kc-ctrl's Ingress
+	// listeners on the host (0 = not published).
+	IngressHTTPPort  int32
+	IngressHTTPSPort int32
+	// InheritIngressPorts keeps the host ports of the running kc-ctrl
+	// when the fields above are 0 (rollback).
+	InheritIngressPorts bool
+	// Timeout bounds each wait (kc-ctrl ready, Pod readiness). A
+	// Deployment's progressDeadlineSeconds overrides it for its rollout.
 	Timeout time.Duration
-	Logger  *slog.Logger
+	// DrainDelay is how long a Pod removed from Service endpoints keeps
+	// running before it is sent SIGTERM, so in-flight requests finish.
+	DrainDelay time.Duration
+	// PollInterval is how often kc-ctrl /status is polled.
+	PollInterval time.Duration
+	Logger       *slog.Logger
 	// Out receives human-readable progress.
 	Out io.Writer
 }
@@ -89,6 +101,14 @@ func New(opts Options) (*Deployer, error) {
 	if opts.Timeout <= 0 {
 		opts.Timeout = 5 * time.Minute
 	}
+	if opts.DrainDelay < 0 {
+		opts.DrainDelay = 0
+	} else if opts.DrainDelay == 0 {
+		opts.DrainDelay = 2 * time.Second
+	}
+	if opts.PollInterval <= 0 {
+		opts.PollInterval = 250 * time.Millisecond
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
@@ -108,6 +128,11 @@ type Input struct {
 	Release  *k8s.Release
 	Plan     *k8s.Plan
 	Upgrade  bool
+	// Atomic rolls back to the previous deployed revision (or uninstalls
+	// a first install) when the release fails. It implies Wait.
+	Atomic bool
+	// Wait blocks until every workload Pod is Ready.
+	Wait bool
 }
 
 // Result summarizes an applied release.
@@ -116,7 +141,11 @@ type Result struct {
 	Layout   *Layout
 	Pods     []RunningPod
 	Config   *ctrlv1.Config
+	Diff     *DiffResult
 }
+
+// ErrRolledBack is wrapped by Up when --atomic rolled a failed release back.
+var ErrRolledBack = errors.New("release failed and was rolled back")
 
 // session is the state of one Up call.
 type session struct {
@@ -129,15 +158,25 @@ type session struct {
 	gen     int64
 	ctrlPod string
 	cfgDir  string
+	ingress [2]int32 // host ports: http, https
+
+	// known maps "<runtime pod name>@<spec hash>" to the instance of the
+	// current or a recent revision, so running Pods of older revisions
+	// keep serving until they are replaced.
+	known map[string]*PodInstance
 
 	mu      sync.Mutex
 	pods    map[string]RunningPod // runtime pod name -> pod
 	desired map[string]bool       // runtime pod names to keep
+	removed map[string]bool       // runtime pod names removed in this session
 	cfg     *ctrlv1.Config
 }
 
 // Up deploys a release: project network, kc-ctrl, PVCs, hooks and
-// workloads in plan order, then records a revision.
+// workloads in plan order, then records a revision. Changed Deployments
+// are rolled out without downtime: surge Pods must pass their startup and
+// readiness probes in kc-ctrl before Service endpoints move to them and
+// the old Pods are drained and stopped.
 func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 	rel := in.Release
 	lock, err := d.opts.Store.TryLock(rel.Name, state.LockOptions{Owner: "kube-compose up"})
@@ -145,21 +184,55 @@ func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 		return nil, err
 	}
 	defer func() { _ = lock.Unlock() }()
+	if in.Atomic {
+		in.Wait = true
+	}
 
+	prev, prevErr := d.opts.Store.DeployedRevision(rel.Name)
 	rev, err := d.opts.Store.CreateRevision(d.revision(in))
 	if err != nil {
 		return nil, err
 	}
 	res, err := d.up(ctx, in)
-	if err != nil {
-		_ = d.opts.Store.SetStatus(rel.Name, rev.Number, state.StatusFailed, err.Error())
+	if err == nil {
+		res.Revision = rev.Number
+		desc := "Install complete"
+		if in.Upgrade {
+			desc = "Upgrade complete"
+		}
+		if err := d.recordDeployed(rel.Name, rev.Number, res, desc); err != nil {
+			return nil, err
+		}
+		return res, nil
+	}
+	verb := "Install"
+	if in.Upgrade {
+		verb = "Upgrade"
+	}
+	_ = d.opts.Store.SetStatus(rel.Name, rev.Number, state.StatusFailed, fmt.Sprintf("%s failed: %v", verb, err))
+	if !in.Atomic {
 		return nil, err
 	}
-	res.Revision = rev.Number
-	if err := d.recordDeployed(rel.Name, rev.Number, res); err != nil {
-		return nil, err
+	// The failed rollout may have been interrupted; recovery must run to
+	// completion regardless.
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*d.opts.Timeout+time.Minute)
+	defer cancel()
+	if prevErr == nil {
+		d.progress("release %s revision %d failed: %v", rel.Name, rev.Number, err)
+		d.progress("rolling back to revision %d (--atomic)", prev.Number)
+		rb, rbErr := d.rollbackLocked(rctx, rel.Name, prev.Number)
+		if rbErr != nil {
+			return nil, fmt.Errorf("%w; rollback to revision %d also failed: %w", err, prev.Number, rbErr)
+		}
+		return nil, fmt.Errorf("%w: revision %d failed, revision %d restores revision %d: %w",
+			ErrRolledBack, rev.Number, rb.Revision, prev.Number, err)
 	}
-	return res, nil
+	d.progress("release %s failed on install: %v; uninstalling (--atomic)", rel.Name, err)
+	if derr := d.down(rctx, rel.Name, DownOptions{Grace: 5}); derr != nil {
+		return nil, fmt.Errorf("%w; uninstall also failed: %w", err, derr)
+	}
+	_ = d.opts.Store.SetStatus(rel.Name, rev.Number, state.StatusFailed, fmt.Sprintf("Install failed and was uninstalled: %v", err))
+	return nil, fmt.Errorf("%w (uninstalled): %w", ErrRolledBack, err)
 }
 
 func (d *Deployer) revision(in *Input) state.Revision {
@@ -183,6 +256,9 @@ func (d *Deployer) revision(in *Input) state.Revision {
 			fmt.Fprintf(&h, "---\n# Source: %s\n%s\n", x.Path, strings.TrimSpace(x.Manifest))
 		}
 		rev.Manifest, rev.Hooks = m.String(), h.String()
+		if b, err := encodeRendered(r); err == nil {
+			rev.Rendered = b
+		}
 	}
 	if hashes, err := k8s.SpecHashes(in.Release); err == nil {
 		rev.SpecHashes = hashes
@@ -190,19 +266,16 @@ func (d *Deployer) revision(in *Input) state.Revision {
 	return rev
 }
 
-func (d *Deployer) recordDeployed(release string, n int, res *Result) error {
-	hist, err := d.opts.Store.History(release)
-	if err != nil {
-		return err
-	}
-	for _, h := range hist {
-		if h.Number != n && h.Status == state.StatusDeployed {
-			if err := d.opts.Store.SetStatus(release, h.Number, state.StatusSuperseded, ""); err != nil {
+func (d *Deployer) recordDeployed(release string, n int, res *Result, desc string) error {
+	if res.Config != nil {
+		if b, err := json.Marshal(res.Config); err == nil {
+			if err := d.opts.Store.UpdateRevision(release, n, func(r *state.Revision) { r.CtrlConfig = b }); err != nil {
 				return err
 			}
 		}
 	}
-	return d.opts.Store.SetStatus(release, n, state.StatusDeployed, fmt.Sprintf("%d pods", len(res.Pods)))
+	// SetStatus(deployed) supersedes every other deployed revision.
+	return d.opts.Store.SetStatus(release, n, state.StatusDeployed, desc)
 }
 
 func (d *Deployer) up(ctx context.Context, in *Input) (*Result, error) {
@@ -212,7 +285,17 @@ func (d *Deployer) up(ctx context.Context, in *Input) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &session{d: d, in: in, caps: caps, pods: map[string]RunningPod{}, desired: map[string]bool{}}
+	s := &session{
+		d: d, in: in, caps: caps, pods: map[string]RunningPod{}, desired: map[string]bool{},
+		removed: map[string]bool{}, known: map[string]*PodInstance{},
+	}
+	existing, err := rt.ListPods(ctx, rel.Name)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.resolveIngressPorts(existing); err != nil {
+		return nil, err
+	}
 	if s.layout, err = d.ensureNetwork(ctx, rel, caps); err != nil {
 		return nil, err
 	}
@@ -229,13 +312,14 @@ func (d *Deployer) up(ctx context.Context, in *Input) (*Result, error) {
 	if s.gen, err = readGeneration(filepath.Join(s.cfgDir, ctrlv1.ConfigFileName)); err != nil {
 		return nil, err
 	}
-	existing, err := rt.ListPods(ctx, rel.Name)
+	diff, err := ComputeDiff(rel, in.Plan, existing, d.opts.DevMounts)
 	if err != nil {
 		return nil, err
 	}
-	// Seed endpoints with Pods that are kept unchanged, so the first
-	// config already routes to them.
-	if err := s.adoptExisting(ctx, existing); err != nil {
+	d.progress("plan: %s", diff.Summary())
+	// Running Pods of this or a recent revision keep serving while the
+	// rest of the release is applied.
+	if err := s.seedRunning(existing); err != nil {
 		return nil, err
 	}
 	if err := s.writeConfig(); err != nil {
@@ -255,16 +339,18 @@ func (d *Deployer) up(ctx context.Context, in *Input) (*Result, error) {
 	if err := s.removeOrphans(ctx, existing); err != nil {
 		return nil, err
 	}
-	if err := s.writeConfig(); err != nil {
+	if err := s.publish(ctx); err != nil {
 		return nil, err
 	}
-	if err := s.waitCtrlGeneration(ctx); err != nil {
-		return nil, err
+	if in.Wait {
+		if err := s.waitAllReady(ctx); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := d.opts.Store.PruneVIPs(rel.Name, keys(s.vips)); err != nil {
 		return nil, err
 	}
-	res := &Result{Layout: s.layout, Config: s.cfg}
+	res := &Result{Layout: s.layout, Config: s.cfg, Diff: diff}
 	for _, p := range s.pods {
 		res.Pods = append(res.Pods, p)
 	}
@@ -351,19 +437,81 @@ func (d *Deployer) allocateVIPs(rel *k8s.Release, l *Layout) (map[string]netip.A
 
 // ---- kc-ctrl ----
 
+// Labels recording kc-ctrl's published Ingress host ports.
+const (
+	LabelIngressHTTPPort  = "io.kube-compose.ingress-http-port"
+	LabelIngressHTTPSPort = "io.kube-compose.ingress-https-port"
+)
+
+// kc-ctrl's Ingress listeners inside its Pod (kc-ctrl defaults).
+const (
+	ctrlIngressHTTPPort  = 8080
+	ctrlIngressHTTPSPort = 8443
+)
+
+// resolveIngressPorts picks the Ingress host ports and checks them
+// against the host's unprivileged port start before anything is created.
+func (s *session) resolveIngressPorts(existing []runtime.PodStatus) error {
+	o := s.d.opts
+	s.ingress = [2]int32{o.IngressHTTPPort, o.IngressHTTPSPort}
+	if o.InheritIngressPorts {
+		for _, p := range existing {
+			if p.Labels[runtime.LabelRole] != "ctrl" {
+				continue
+			}
+			for i, l := range []string{LabelIngressHTTPPort, LabelIngressHTTPSPort} {
+				if s.ingress[i] == 0 {
+					if n, err := strconv.ParseInt(p.Labels[l], 10, 32); err == nil {
+						s.ingress[i] = int32(n)
+					}
+				}
+			}
+		}
+	}
+	return CheckHostPorts(s.caps, s.ingress[0], s.ingress[1])
+}
+
+// CheckHostPorts fails early, with the exact sysctl to run, when a
+// rootless runtime cannot bind a requested privileged host port.
+func CheckHostPorts(caps runtime.Capabilities, ports ...int32) error {
+	for _, p := range ports {
+		if p < 0 || p > 65535 {
+			return fmt.Errorf("invalid Ingress host port %d", p)
+		}
+		if p == 0 || !caps.Rootless || caps.UnprivilegedPortStart < 0 || int(p) >= caps.UnprivilegedPortStart {
+			continue
+		}
+		return fmt.Errorf("rootless %s cannot publish host port %d: net.ipv4.ip_unprivileged_port_start is %d\n"+
+			"hint: run `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=%d` (persist it in /etc/sysctl.d/), "+
+			"or pick an unprivileged port with --ingress-http-port/--ingress-https-port (e.g. 8080/8443)",
+			caps.RuntimeName, p, caps.UnprivilegedPortStart, p)
+	}
+	return nil
+}
+
 func (s *session) ctrlSpec() runtime.PodSpec {
 	l, rel := s.layout, s.in.Release
-	hash := k8s.ShortHash(hashJSON([]any{s.d.opts.CtrlImage, l, s.cfgDir}))
+	hash := k8s.ShortHash(hashJSON([]any{s.d.opts.CtrlImage, l, s.cfgDir, s.ingress}))
 	labels := runtime.MergeLabels(
 		runtime.OwnerLabels(rel.Name, rel.Namespace, "ctrl/"+CtrlPodName, hash),
 		map[string]string{runtime.LabelRole: "ctrl", runtime.LabelPod: CtrlPodName},
 	)
+	var ports []runtime.PortMapping
+	if p := s.ingress[0]; p > 0 {
+		labels[LabelIngressHTTPPort] = strconv.Itoa(int(p))
+		ports = append(ports, runtime.PortMapping{HostPort: p, ContainerPort: ctrlIngressHTTPPort, Protocol: "TCP"})
+	}
+	if p := s.ingress[1]; p > 0 {
+		labels[LabelIngressHTTPSPort] = strconv.Itoa(int(p))
+		ports = append(ports, runtime.PortMapping{HostPort: p, ContainerPort: ctrlIngressHTTPSPort, Protocol: "TCP"})
+	}
 	img := s.d.opts.CtrlImage
 	return runtime.PodSpec{
 		Name:          RuntimeName(rel.Name, rel.Namespace, CtrlPodName),
 		Hostname:      CtrlPodName,
 		Network:       l.Network,
 		StaticIP:      l.CtrlIP.String(),
+		Ports:         ports,
 		RestartPolicy: "Always",
 		// Lets the unprivileged kc-ctrl bind :53 and Service ports < 1024
 		// inside its own network namespace only.
@@ -410,7 +558,7 @@ func (s *session) ensureCtrl(ctx context.Context, existing []runtime.PodStatus) 
 			return s.waitCtrlGeneration(ctx)
 		}
 		s.d.progress("replacing kc-ctrl (spec changed)")
-		if err := s.removePod(ctx, p, 5); err != nil {
+		if err := s.destroy(ctx, p, 5); err != nil {
 			return err
 		}
 	}
@@ -444,8 +592,12 @@ func CtrlStatus(ctx context.Context, rt runtime.Driver, ctrlPodID string) (*stat
 	return &r, nil
 }
 
-func (s *session) pollCtrl(ctx context.Context, what string, done func(*status.Report) bool) error {
-	ctx, cancel := context.WithTimeout(ctx, s.d.opts.Timeout)
+// pollCtrl polls kc-ctrl /status until done reports true or timeout.
+func (s *session) pollCtrl(ctx context.Context, timeout time.Duration, what string, done func(*status.Report) bool) error {
+	if timeout <= 0 {
+		timeout = s.d.opts.Timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var last error
 	for {
@@ -461,19 +613,76 @@ func (s *session) pollCtrl(ctx context.Context, what string, done func(*status.R
 		select {
 		case <-ctx.Done():
 			if last != nil {
-				return fmt.Errorf("timed out waiting for %s: %w", what, last)
+				return fmt.Errorf("timed out after %s waiting for %s: %w", timeout, what, last)
 			}
-			return fmt.Errorf("timed out waiting for %s", what)
-		case <-time.After(250 * time.Millisecond):
+			return fmt.Errorf("timed out after %s waiting for %s", timeout, what)
+		case <-time.After(s.d.opts.PollInterval):
 		}
 	}
 }
 
 func (s *session) waitCtrlGeneration(ctx context.Context) error {
+	s.mu.Lock()
 	want := s.gen
-	return s.pollCtrl(ctx, fmt.Sprintf("kc-ctrl to apply config generation %d", want), func(r *status.Report) bool {
+	s.mu.Unlock()
+	return s.pollCtrl(ctx, 0, fmt.Sprintf("kc-ctrl to apply config generation %d", want), func(r *status.Report) bool {
 		return r.Generation >= want
 	})
+}
+
+// waitReady blocks until kc-ctrl reports every Pod in ids Ready. Pods
+// without startup/readiness probes are not listed and count as Ready.
+func (s *session) waitReady(ctx context.Context, timeout time.Duration, what string, ids []string) error {
+	s.mu.Lock()
+	want := s.gen
+	s.mu.Unlock()
+	var pending []string
+	err := s.pollCtrl(ctx, timeout, what, func(r *status.Report) bool {
+		if r.Generation < want {
+			return false
+		}
+		ready := map[string]bool{}
+		for _, p := range r.Pods {
+			ready[p.PodID] = p.Ready
+		}
+		pending = pending[:0]
+		for _, id := range ids {
+			if v, ok := ready[id]; ok && !v {
+				pending = append(pending, id)
+			}
+		}
+		return len(pending) == 0
+	})
+	if err != nil && len(pending) > 0 {
+		names := make([]string, 0, len(pending))
+		s.mu.Lock()
+		for _, id := range pending {
+			for _, p := range s.pods {
+				if p.ID == id {
+					names = append(names, p.Instance.PodName)
+				}
+			}
+		}
+		s.mu.Unlock()
+		sort.Strings(names)
+		return fmt.Errorf("%w (not Ready: %s)", err, strings.Join(names, ", "))
+	}
+	return err
+}
+
+// waitAllReady waits for every serving workload Pod (--wait/--atomic).
+func (s *session) waitAllReady(ctx context.Context) error {
+	s.mu.Lock()
+	var ids []string
+	for _, p := range s.pods {
+		ids = append(ids, p.ID)
+	}
+	s.mu.Unlock()
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Strings(ids)
+	return s.waitReady(ctx, 0, "all Pods to become Ready", ids)
 }
 
 // ---- config ----
@@ -511,6 +720,18 @@ func (s *session) writeConfig() error {
 	return WriteCtrlConfig(s.cfgDir, s.cfg)
 }
 
+// publish writes the next config generation and waits until kc-ctrl
+// serves it.
+func (s *session) publish(ctx context.Context) error {
+	if err := s.writeConfig(); err != nil {
+		return err
+	}
+	if s.ctrlPod == "" {
+		return nil
+	}
+	return s.waitCtrlGeneration(ctx)
+}
+
 // WriteCtrlConfig writes cfg to dir/ctrl-config.json through a temporary
 // file and os.Rename, so kc-ctrl never reads a partial file.
 func WriteCtrlConfig(dir string, cfg *ctrlv1.Config) error {
@@ -545,207 +766,75 @@ func WriteCtrlConfig(dir string, cfg *ctrlv1.Config) error {
 	return os.Rename(tmp.Name(), filepath.Join(dir, ctrlv1.ConfigFileName))
 }
 
-// ---- workloads ----
+// ---- Pod removal ----
 
-func (s *session) instances(o *k8s.Object) ([]*PodInstance, error) {
-	hash, err := PodSpecHash(s.in.Release, o, s.d.opts.DevMounts)
-	if err != nil {
-		return nil, err
-	}
-	var out []*PodInstance
-	for i, name := range PodNames(o, hash) {
-		ord := -1
-		if o.Kind() == "StatefulSet" {
-			ord = i
-		}
-		inst, err := TranslatePod(s.env, s.in.Release, o, name, ord, hash)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, inst)
-	}
-	return out, nil
-}
-
-// adoptExisting registers running Pods whose spec is unchanged, so they
-// keep receiving traffic while the rest of the release is applied.
-func (s *session) adoptExisting(ctx context.Context, existing []runtime.PodStatus) error {
-	for _, o := range s.in.Release.Objects {
-		if !IsPodWorkload(o) {
-			continue
-		}
-		insts, err := s.instances(o)
-		if err != nil {
-			return err
-		}
-		for _, inst := range insts {
-			for _, p := range existing {
-				if p.Name == inst.Spec.Name && p.Labels[runtime.LabelSpecHash] == inst.SpecHash && p.IP != "" {
-					s.pods[p.Name] = RunningPod{Instance: inst, ID: p.ID, IP: p.IP}
-				}
-			}
-		}
-	}
-	_ = ctx
-	return nil
-}
-
-func (s *session) applyNode(ctx context.Context, n *k8s.Node, existing []runtime.PodStatus) error {
-	o := n.Object
-	switch o.Kind() {
-	case "PersistentVolumeClaim":
-		pvc, ok := o.Obj.(*corev1.PersistentVolumeClaim)
-		if !ok {
-			return nil
-		}
-		name := RuntimeName(s.in.Release.Name, o.Namespace, o.Name)
-		labels := runtime.MergeLabels(
-			runtime.OwnerLabels(s.in.Release.Name, o.Namespace, "persistentvolumeclaim/"+o.Name, k8s.ShortHash(hashJSON(pvc.Spec))),
-			map[string]string{runtime.LabelRole: "pvc"},
-		)
-		return s.d.opts.Runtime.EnsureVolume(ctx, runtime.VolumeSpec{Name: name, Labels: labels})
-	case "Job":
-		return s.runJob(ctx, o)
-	case "CronJob":
-		s.d.log.Warn("CronJob scheduling is not implemented yet; skipped", "cronjob", o.Key())
+// retire takes Pods out of Service endpoints, waits until kc-ctrl stops
+// routing to them plus DrainDelay for in-flight requests, then stops them
+// (SIGTERM, terminationGracePeriodSeconds) and removes them.
+func (s *session) retire(ctx context.Context, pods ...runtime.PodStatus) error {
+	if len(pods) == 0 {
 		return nil
 	}
-	if IsPodWorkload(o) {
-		return s.applyWorkload(ctx, o, existing)
-	}
-	return nil
-}
-
-func gracePeriod(tpl *corev1.PodTemplateSpec) int {
-	if tpl != nil && tpl.Spec.TerminationGracePeriodSeconds != nil {
-		return int(*tpl.Spec.TerminationGracePeriodSeconds)
-	}
-	return 30
-}
-
-func orderedReady(o *k8s.Object) bool {
-	sts, ok := o.Obj.(*appsv1.StatefulSet)
-	return ok && sts.Spec.PodManagementPolicy != appsv1.ParallelPodManagement
-}
-
-func (s *session) applyWorkload(ctx context.Context, o *k8s.Object, existing []runtime.PodStatus) error {
-	insts, err := s.instances(o)
-	if err != nil {
-		return err
-	}
-	ref := WorkloadRef(o)
-	byName := map[string]runtime.PodStatus{}
-	for _, p := range existing {
-		if p.Labels[runtime.LabelWorkload] == ref && p.Labels[runtime.LabelNamespace] == o.Namespace {
-			byName[p.Name] = p
-		}
-	}
-	for _, inst := range insts {
-		s.desired[inst.Spec.Name] = true
-		if cur, ok := byName[inst.Spec.Name]; ok {
-			if cur.Labels[runtime.LabelSpecHash] == inst.SpecHash {
-				if err := s.d.opts.Runtime.StartPod(ctx, cur.ID); err != nil {
-					return err
-				}
-				if err := s.track(ctx, inst, cur.ID); err != nil {
-					return err
-				}
-				if err := s.waitOrdinal(ctx, o, inst); err != nil {
-					return err
-				}
-				continue
-			}
-			// Same name, new spec (StatefulSet ordinal): replace in place.
-			if err := s.removePod(ctx, cur, gracePeriod(inst.Template)); err != nil {
-				return err
-			}
-		}
-		if err := s.createAndStart(ctx, inst); err != nil {
-			return err
-		}
-		if err := s.waitOrdinal(ctx, o, inst); err != nil {
-			return err
-		}
-	}
-	// Remove superseded Pods of this workload (e.g. old Deployment hash).
-	for name, p := range byName {
-		if !s.desired[name] {
-			s.d.progress("removing superseded pod %s", p.Labels[runtime.LabelPod])
-			if err := s.removePod(ctx, p, gracePeriod(k8s.PodTemplate(o))); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (s *session) createAndStart(ctx context.Context, inst *PodInstance) error {
-	rt := s.d.opts.Runtime
-	for _, v := range inst.Volumes {
-		if err := rt.EnsureVolume(ctx, v); err != nil {
-			return err
-		}
-	}
-	res := materializer.ReleaseResolver{Release: s.in.Release, Namespace: inst.Workload.Namespace}
-	for _, mv := range inst.Materialized {
-		if _, err := s.d.opts.Materializer.Materialize(mv.Ref, mv.Volume, res); err != nil {
-			return err
-		}
-	}
-	st, err := rt.CreatePod(ctx, inst.Spec)
-	if err != nil {
-		return err
-	}
-	if err := rt.StartPod(ctx, st.ID); err != nil {
-		return err
-	}
-	s.d.progress("pod %s started (%s)", inst.PodName, WorkloadRef(inst.Workload))
-	return s.track(ctx, inst, st.ID)
-}
-
-// track records a started Pod's IP and publishes it to kc-ctrl.
-func (s *session) track(ctx context.Context, inst *PodInstance, id string) error {
-	st, err := s.d.opts.Runtime.InspectPod(ctx, id)
-	if err != nil {
-		return err
-	}
+	serving := false
+	graces := make([]int, len(pods))
 	s.mu.Lock()
-	s.pods[inst.Spec.Name] = RunningPod{Instance: inst, ID: st.ID, IP: st.IP}
-	s.mu.Unlock()
-	return s.writeConfig()
-}
-
-// waitOrdinal blocks until a StatefulSet Pod is Ready (OrderedReady).
-func (s *session) waitOrdinal(ctx context.Context, o *k8s.Object, inst *PodInstance) error {
-	if !orderedReady(o) {
-		return nil
-	}
-	id := s.pods[inst.Spec.Name].ID
-	want := s.gen
-	return s.pollCtrl(ctx, "pod "+inst.PodName+" to become Ready", func(r *status.Report) bool {
-		if r.Generation < want {
-			return false
+	for i, p := range pods {
+		graces[i] = 30
+		if rp, ok := s.pods[p.Name]; ok {
+			graces[i] = gracePeriod(rp.Instance.Template)
+			serving = serving || !rp.Pending
+			delete(s.pods, p.Name)
+		} else if o := s.workloadOf(p); o != nil {
+			graces[i] = gracePeriod(k8s.PodTemplate(o))
 		}
-		for _, p := range r.Pods {
-			if p.PodID == id {
-				return p.Ready
+	}
+	s.mu.Unlock()
+	if s.ctrlPod != "" {
+		if err := s.publish(ctx); err != nil {
+			return err
+		}
+		if serving && s.d.opts.DrainDelay > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(s.d.opts.DrainDelay):
 			}
 		}
-		// Pods without probes are not listed and count as ready.
-		return true
-	})
+	}
+	for i, p := range pods {
+		s.d.progress("stopping pod %s (grace %ds)", podLabel(p), graces[i])
+		if err := s.destroy(ctx, p, graces[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-func (s *session) removePod(ctx context.Context, p runtime.PodStatus, grace int) error {
+// workloadOf returns the current release's workload owning p, if any.
+func (s *session) workloadOf(p runtime.PodStatus) *k8s.Object {
+	for _, o := range s.in.Release.Objects {
+		if WorkloadRef(o) == p.Labels[runtime.LabelWorkload] && o.Namespace == p.Labels[runtime.LabelNamespace] {
+			return o
+		}
+	}
+	return nil
+}
+
+func podLabel(p runtime.PodStatus) string {
+	if n := p.Labels[runtime.LabelPod]; n != "" {
+		return n
+	}
+	return p.Name
+}
+
+// destroy stops and removes a Pod and its emptyDir and materialized
+// volumes without touching kc-ctrl's config.
+func (s *session) destroy(ctx context.Context, p runtime.PodStatus, grace int) error {
 	rt := s.d.opts.Runtime
 	s.mu.Lock()
 	delete(s.pods, p.Name)
+	s.removed[p.Name] = true
 	s.mu.Unlock()
-	if s.ctrlPod != "" && p.Labels[runtime.LabelRole] != "ctrl" {
-		if err := s.writeConfig(); err != nil {
-			return err
-		}
-	}
 	if err := rt.StopPod(ctx, p.ID, grace); err != nil && !errors.Is(err, runtime.ErrNotFound) {
 		return err
 	}
@@ -783,122 +872,26 @@ func removePodVolumes(ctx context.Context, rt Runtime, m *materializer.Materiali
 	return nil
 }
 
+// removeOrphans removes workload Pods and Job Pods whose objects left the
+// chart. Hook Pods are governed by their hook-delete-policy.
 func (s *session) removeOrphans(ctx context.Context, existing []runtime.PodStatus) error {
+	var stale []runtime.PodStatus
 	for _, p := range existing {
-		role := p.Labels[runtime.LabelRole]
-		if role == "ctrl" || s.desired[p.Name] {
+		if s.desired[p.Name] || s.removed[p.Name] {
 			continue
 		}
-		if role == "job" {
-			continue
-		}
-		s.d.progress("removing pod %s (no longer in the chart)", p.Labels[runtime.LabelPod])
-		if err := s.removePod(ctx, p, 10); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// ---- Jobs and hooks ----
-
-func (s *session) runJob(ctx context.Context, o *k8s.Object) error {
-	job, ok := o.Obj.(*batchv1.Job)
-	if !ok {
-		return nil
-	}
-	rt := s.d.opts.Runtime
-	hash, err := PodSpecHash(s.in.Release, o, nil)
-	if err != nil {
-		return err
-	}
-	inst, err := TranslatePod(s.env, s.in.Release, o, o.Name, -1, hash)
-	if err != nil {
-		return err
-	}
-	inst.Spec.Labels[runtime.LabelRole] = "job"
-	inits, mains := inst.Spec.InitContainers, inst.Spec.Containers
-	inst.Spec.InitContainers, inst.Spec.Containers = nil, nil
-
-	attempts := 7
-	if job.Spec.BackoffLimit != nil {
-		attempts = int(*job.Spec.BackoffLimit) + 1
-	}
-	var runErr error
-	for attempt := 1; attempt <= attempts; attempt++ {
-		runErr = s.runJobOnce(ctx, inst, inits, mains)
-		if runErr == nil || ctx.Err() != nil {
-			break
-		}
-		s.d.log.Warn("job attempt failed", "job", o.Key(), "attempt", attempt, "err", runErr)
-	}
-	// The Job's Pod is removed after it completes; per-container output of
-	// failures is logged by the runtime driver.
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
-	defer cancel()
-	if p, err := rt.InspectPod(rctx, inst.Spec.Name); err == nil {
-		_ = s.removePod(rctx, p, 0)
-	}
-	if runErr != nil {
-		kind := "Job"
-		if o.Hook != nil {
-			kind = "hook"
-		}
-		return fmt.Errorf("%s %s failed: %w", kind, o.Name, runErr)
-	}
-	s.d.progress("job %s completed", o.Name)
-	return nil
-}
-
-func (s *session) runJobOnce(ctx context.Context, inst *PodInstance, inits, mains []runtime.ContainerSpec) error {
-	rt := s.d.opts.Runtime
-	if p, err := rt.InspectPod(ctx, inst.Spec.Name); err == nil {
-		if err := s.removePod(ctx, p, 0); err != nil {
-			return err
-		}
-	}
-	for _, v := range inst.Volumes {
-		if err := rt.EnsureVolume(ctx, v); err != nil {
-			return err
-		}
-	}
-	res := materializer.ReleaseResolver{Release: s.in.Release, Namespace: inst.Workload.Namespace}
-	for _, mv := range inst.Materialized {
-		if _, err := s.d.opts.Materializer.Materialize(mv.Ref, mv.Volume, res); err != nil {
-			return err
-		}
-	}
-	st, err := rt.CreatePod(ctx, inst.Spec)
-	if err != nil {
-		return err
-	}
-	if err := rt.StartPod(ctx, st.ID); err != nil {
-		return err
-	}
-	for _, c := range inits {
-		code, err := rt.RunOneShot(ctx, st.ID, c)
-		if err != nil {
-			return err
-		}
-		if code != 0 {
-			return fmt.Errorf("initContainer %s exited with code %d", c.Name, code)
-		}
-	}
-	errs := make([]error, len(mains))
-	var wg sync.WaitGroup
-	for i, c := range mains {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			code, err := rt.RunOneShot(ctx, st.ID, c)
-			if err == nil && code != 0 {
-				err = fmt.Errorf("container %s exited with code %d", c.Name, code)
+		switch p.Labels[runtime.LabelRole] {
+		case "workload":
+			s.d.progress("removing pod %s (no longer in the chart)", podLabel(p))
+			stale = append(stale, p)
+		case "job":
+			s.d.progress("removing job pod %s (no longer in the chart)", podLabel(p))
+			if err := s.destroy(ctx, p, 0); err != nil {
+				return err
 			}
-			errs[i] = err
-		}()
+		}
 	}
-	wg.Wait()
-	return errors.Join(errs...)
+	return s.retire(ctx, stale...)
 }
 
 // ---- down ----
@@ -918,6 +911,16 @@ func (d *Deployer) Down(ctx context.Context, release string, opts DownOptions) e
 		return err
 	}
 	defer func() { _ = lock.Unlock() }()
+	if err := d.down(ctx, release, opts); err != nil {
+		return err
+	}
+	if latest, err := d.opts.Store.LatestRevision(release); err == nil {
+		_ = d.opts.Store.SetStatus(release, latest.Number, state.StatusUninstalled, "Uninstalled by down")
+	}
+	return nil
+}
+
+func (d *Deployer) down(ctx context.Context, release string, opts DownOptions) error {
 	rt := d.opts.Runtime
 	pods, err := rt.ListPods(ctx, release)
 	if err != nil {
@@ -965,9 +968,6 @@ func (d *Deployer) Down(ctx context.Context, release string, opts DownOptions) e
 	}
 	if err := os.RemoveAll(filepath.Join(d.opts.CtrlConfigRoot, release)); err != nil {
 		return err
-	}
-	if latest, err := d.opts.Store.LatestRevision(release); err == nil {
-		_ = d.opts.Store.SetStatus(release, latest.Number, state.StatusUninstalled, "down")
 	}
 	// The network is gone, so no Pod references the Service IPs; the
 	// next `up` may even pick another VIP mode. Allocations are

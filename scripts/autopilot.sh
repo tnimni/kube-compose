@@ -3,6 +3,20 @@ set -euo pipefail
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/go/bin:$PATH"
 
+is_valid_uuid() {
+  local re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  [[ "${1:-}" =~ $re ]]
+}
+
+INITIAL_SESSION_ID=""
+if [[ "${1:-}" == "--resume" ]]; then
+  if ! is_valid_uuid "${2:-}"; then
+    echo "❌ Usage: $0 [--resume <valid-session-uuid>]"
+    exit 1
+  fi
+  INITIAL_SESSION_ID="$2"
+fi
+
 for bin in go golangci-lint make git python3 claude; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     echo "❌ Missing required tool: $bin"
@@ -15,8 +29,8 @@ if [[ ! -f PROGRESS.md ]]; then
   exit 1
 fi
 
-# Fail fast ($0) if the working tree is already dirty before starting
-if [[ -n "$(git status --porcelain)" ]]; then
+# Allow dirty working tree only when explicitly resuming an interrupted session
+if [[ -z "$INITIAL_SESSION_ID" && -n "$(git status --porcelain)" ]]; then
   echo "❌ Working tree is dirty before starting. Commit or stash changes first:"
   git status -s
   exit 1
@@ -57,14 +71,14 @@ import re, sys
 current_phase = None
 with open("PROGRESS.md", encoding="utf-8") as f:
     for line in f:
-        # Skip legend/header lines listing all three statuses
-        if "PENDING" in line and "IN_PROGRESS" in line and "DONE" in line:
+        s = line.strip()
+        if "PENDING" in s and "IN_PROGRESS" in s and "DONE" in s:
             continue
-        m = re.search(r"Phase\s+(\d+)", line, re.IGNORECASE) or re.match(r"^\|\s*(\d+)\s*\|", line.strip())
+        m = re.search(r"Phase\s+(\d+)", s, re.IGNORECASE) or re.match(r"^\|\s*(\d+)\s*\|", s)
         if m:
             current_phase = m.group(1)
-        if re.search(r"\b(PENDING|IN_PROGRESS)\b", line):
-            print(f"{current_phase if current_phase is not None else 'unknown'}\t{line.strip()}")
+        if current_phase is not None and re.search(r"\b(PENDING|IN_PROGRESS)\b", s):
+            print(f"{current_phase}\t{s}")
             sys.exit(0)
 PY
 }
@@ -84,6 +98,9 @@ rl_pattern = re.compile(
     r"hit your limit|usage limit|rate limit|out of extra usage|5-hour limit|weekly limit",
     re.IGNORECASE,
 )
+uuid_pattern = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
 with open(path, "r", encoding="utf-8", errors="ignore") as f:
     for line in f:
@@ -95,8 +112,9 @@ with open(path, "r", encoding="utf-8", errors="ignore") as f:
         except Exception:
             continue
 
-        if not session_id and isinstance(obj.get("session_id"), str):
-            session_id = obj["session_id"]
+        sid = obj.get("session_id")
+        if not session_id and isinstance(sid, str) and uuid_pattern.match(sid.strip()):
+            session_id = sid.strip()
 
         if obj.get("type") == "rate_limit_event":
             info = obj.get("rate_limit_info") or {}
@@ -120,7 +138,7 @@ with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 final_result_rl = True
 
 rate_limited = (not final_result_ok) and (final_result_rl or last_status_rejected)
-print(f"{1 if rate_limited else 0} {resets_at} {1 if final_result_ok else 0} {session_id}")
+print(f"{1 if rate_limited else 0} {resets_at} {1 if final_result_ok else 0} {session_id or '-'}")
 PY
 }
 
@@ -150,7 +168,7 @@ probe_claude_available() {
     --output-format stream-json \
     --verbose </dev/null >"$probe_log" 2>&1 || rc=$?
 
-  read -r probe_rl probe_resets probe_ok _ < <(parse_run_log "$probe_log")
+  read -r probe_rl probe_resets probe_ok _ < <(parse_run_log "$probe_log") || true
   rm -f "$probe_log"
 
   probe_rl="${probe_rl:-1}"
@@ -181,6 +199,10 @@ for ((i=0; i<MAX_PHASES; i++)); do
   echo "============================================================"
 
   SESSION_ID=""
+  if [[ -n "$INITIAL_SESSION_ID" ]]; then
+    SESSION_ID="$INITIAL_SESSION_ID"
+    INITIAL_SESSION_ID=""
+  fi
   ATTEMPT=0
 
   while true; do
@@ -188,14 +210,7 @@ for ((i=0; i<MAX_PHASES; i++)); do
     LOG_FILE=".autopilot-phase-${PHASE_NUM}-attempt-${ATTEMPT}.jsonl"
     CLAUDE_RC=0
 
-    if [[ -z "$SESSION_ID" ]]; then
-      claude -p "$PROMPT" \
-        --model "$MODEL" \
-        --permission-mode auto \
-        --max-turns "$MAX_TURNS_PER_PHASE" \
-        --output-format stream-json \
-        --verbose 2>&1 | tee "$LOG_FILE" || CLAUDE_RC=$?
-    else
+    if is_valid_uuid "$SESSION_ID"; then
       echo "🔁 Resuming session $SESSION_ID (attempt $ATTEMPT)..."
       claude -p "$RESUME_PROMPT" \
         --resume "$SESSION_ID" \
@@ -204,10 +219,20 @@ for ((i=0; i<MAX_PHASES; i++)); do
         --max-turns "$MAX_TURNS_PER_PHASE" \
         --output-format stream-json \
         --verbose 2>&1 | tee "$LOG_FILE" || CLAUDE_RC=$?
+    else
+      claude -p "$PROMPT" \
+        --model "$MODEL" \
+        --permission-mode auto \
+        --max-turns "$MAX_TURNS_PER_PHASE" \
+        --output-format stream-json \
+        --verbose 2>&1 | tee "$LOG_FILE" || CLAUDE_RC=$?
     fi
 
-    read -r RATE_LIMITED RESETS_AT DETECTED_SID < <(parse_run_log "$LOG_FILE")
-    if [[ -n "${DETECTED_SID:-}" ]]; then
+    read -r RATE_LIMITED RESETS_AT RESULT_OK DETECTED_SID < <(parse_run_log "$LOG_FILE") || true
+    RATE_LIMITED="${RATE_LIMITED:-0}"
+    RESETS_AT="${RESETS_AT:-0}"
+    RESULT_OK="${RESULT_OK:-0}"
+    if is_valid_uuid "${DETECTED_SID:-}"; then
       SESSION_ID="$DETECTED_SID"
     fi
 
@@ -269,7 +294,7 @@ for ((i=0; i<MAX_PHASES; i++)); do
   done
 
   if [[ -n "$(git status --porcelain)" ]]; then
-    echo "❌ Working tree dirty after phase run $((i+1)). Inspect $LOG_FILE and resume."
+    echo "❌ Working tree dirty after Phase ${PHASE_NUM}. Inspect $LOG_FILE and resume."
     exit 1
   fi
 done

@@ -214,7 +214,8 @@ func lintHook(o *Object, diag func(Status, Severity, string) Diagnostic) []Diagn
 	var out []Diagnostic
 	for _, ev := range o.Hook.Events {
 		switch ev {
-		case helm.HookPreInstall, helm.HookPostInstall, helm.HookPreUpgrade, helm.HookPostUpgrade:
+		case helm.HookPreInstall, helm.HookPostInstall, helm.HookPreUpgrade, helm.HookPostUpgrade,
+			helm.HookPreRollback, helm.HookPostRollback:
 		default:
 			out = append(out, diag(Degraded, SeverityWarn, fmt.Sprintf("hook event %q is not executed by kube-compose", ev)))
 		}

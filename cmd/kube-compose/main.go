@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -25,7 +26,8 @@ provides Service DNS, proxying, Ingress, probes and CronJobs.`,
 		SilenceErrors: true,
 		Version:       version.String(),
 	}
-	root.AddCommand(newVersionCmd(), newTemplateCmd(), newLintCmd(), newUpCmd(), newDownCmd())
+	root.AddCommand(newVersionCmd(), newTemplateCmd(), newLintCmd(), newInspectCmd(), newUpCmd(), newDiffCmd(),
+		newDownCmd(), newPsCmd(), newLogsCmd(), newExecCmd(), newHistoryCmd(), newRollbackCmd())
 	return root
 }
 
@@ -45,6 +47,10 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := newRootCmd().ExecuteContext(ctx)
 	stop()
+	var ee *exitError
+	if errors.As(err, &ee) {
+		os.Exit(ee.code)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
 		os.Exit(1)

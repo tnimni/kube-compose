@@ -44,6 +44,10 @@ type Revision struct {
 	SpecHashes map[string]string `json:"specHashes,omitempty"`
 	// CtrlConfig is the kc-ctrl config JSON applied for this revision.
 	CtrlConfig json.RawMessage `json:"ctrlConfig,omitempty"`
+	// Rendered is the structured rendered release (manifests and hooks
+	// with their metadata) that rollback decodes again. Its encoding is
+	// owned by the reconciler.
+	Rendered json.RawMessage `json:"rendered,omitempty"`
 	CreatedAt  time.Time       `json:"createdAt"`
 	UpdatedAt  time.Time       `json:"updatedAt"`
 }
@@ -219,4 +223,45 @@ func (s *Store) SetStatus(release string, n int, status RevisionStatus, descript
 		rev.UpdatedAt = now
 		return putRevision(revs, &rev)
 	})
+}
+
+// UpdateRevision applies fn to revision n of release and stores the
+// result. fn must not change Release or Number.
+func (s *Store) UpdateRevision(release string, n int, fn func(*Revision)) error {
+	return s.update(func(tx *bolt.Tx) error {
+		revs := revisionsBucket(tx, release)
+		if revs == nil {
+			return fmt.Errorf("release %q: %w", release, ErrNotFound)
+		}
+		v := revs.Get(revKey(n))
+		if v == nil {
+			return fmt.Errorf("release %q revision %d: %w", release, n, ErrNotFound)
+		}
+		var rev Revision
+		if err := json.Unmarshal(v, &rev); err != nil {
+			return err
+		}
+		fn(&rev)
+		rev.Release, rev.Number = release, n
+		rev.UpdatedAt = s.now().UTC()
+		return putRevision(revs, &rev)
+	})
+}
+
+// Releases returns the names of every release with recorded state.
+func (s *Store) Releases() ([]string, error) {
+	var out []string
+	err := s.view(func(tx *bolt.Tx) error {
+		b := tx.Bucket(bucketReleases)
+		if b == nil {
+			return nil
+		}
+		return b.ForEach(func(k, v []byte) error {
+			if v == nil {
+				out = append(out, string(k))
+			}
+			return nil
+		})
+	})
+	return out, err
 }
