@@ -51,8 +51,16 @@ func envOr(k, def string) string {
 
 func defaultCtrlImage() string { return "localhost/kube-compose/kc-ctrl:" + version.Version }
 
-// dataDir is $XDG_DATA_HOME/kube-compose (or the root equivalent).
+// dataDirEnv relocates the data directory (state database, ConfigMap
+// volumes, kc-ctrl configuration).
+const dataDirEnv = "KUBE_COMPOSE_DATA_DIR"
+
+// dataDir is $KUBE_COMPOSE_DATA_DIR, else $XDG_DATA_HOME/kube-compose
+// (or /var/lib/kube-compose as root).
 func dataDir() (string, error) {
+	if d := os.Getenv(dataDirEnv); d != "" {
+		return filepath.Abs(d)
+	}
 	root, err := materializer.DefaultConfigRoot()
 	if err != nil {
 		return "", err
@@ -122,9 +130,18 @@ func (f *runtimeFlags) openDriver() (*podman.Driver, error) {
 	return podman.New(podman.Options{Socket: f.socket, Logger: slog.Default()})
 }
 
+// statePath is the release state database location.
+func statePath() (string, error) {
+	if d := os.Getenv(dataDirEnv); d != "" {
+		abs, err := filepath.Abs(d)
+		return filepath.Join(abs, state.DBFileName), err
+	}
+	return state.DefaultPath()
+}
+
 // openStore opens the release state database.
 func openStore() (*state.Store, error) {
-	dbPath, err := state.DefaultPath()
+	dbPath, err := statePath()
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,65 @@
+{
+  "generation": 1,
+  "release": "demo",
+  "namespace": "default",
+  "upstreamDNS": null,
+  "adminAddr": ":19090",
+  "services": [
+    {
+      "name": "db",
+      "namespace": "default",
+      "clusterIP": "None",
+      "ports": [
+        {
+          "name": "http",
+          "protocol": "TCP",
+          "port": 8080,
+          "targetPort": 8080
+        }
+      ],
+      "endpoints": [
+        {
+          "podID": "demo_default_db-0",
+          "podIP": "10.90.7.72",
+          "podName": "db-0"
+        },
+        {
+          "podID": "demo_default_db-1",
+          "podIP": "10.90.7.118",
+          "podName": "db-1"
+        }
+      ]
+    }
+  ],
+  "ingresses": [],
+  "probes": [
+    {
+      "podID": "demo_default_db-0",
+      "podIP": "10.90.7.72",
+      "containerName": "db",
+      "readiness": {
+        "type": "tcpSocket",
+        "port": 8080,
+        "initialDelaySeconds": 0,
+        "periodSeconds": 2,
+        "timeoutSeconds": 1,
+        "successThreshold": 1,
+        "failureThreshold": 3
+      }
+    },
+    {
+      "podID": "demo_default_db-1",
+      "podIP": "10.90.7.118",
+      "containerName": "db",
+      "readiness": {
+        "type": "tcpSocket",
+        "port": 8080,
+        "initialDelaySeconds": 0,
+        "periodSeconds": 2,
+        "timeoutSeconds": 1,
+        "successThreshold": 1,
+        "failureThreshold": 3
+      }
+    }
+  ]
+}

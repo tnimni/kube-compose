@@ -141,6 +141,9 @@ func (d *Deployer) Rollback(ctx context.Context, release string, to int) (*Resul
 		return nil, err
 	}
 	defer func() { _ = lock.Unlock() }()
+	if err := CheckRuntimeTarget(d.opts.Store, release); err != nil {
+		return nil, err
+	}
 	if to <= 0 {
 		if to, err = d.previousRevision(release); err != nil {
 			return nil, err

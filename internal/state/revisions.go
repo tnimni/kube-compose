@@ -23,6 +23,9 @@ const (
 	StatusUninstalled     RevisionStatus = "uninstalled"
 )
 
+// TargetSystemd marks revisions deployed as Podman Quadlet units.
+const TargetSystemd = "systemd"
+
 // Revision is one recorded deployment of a release.
 type Revision struct {
 	Release   string `json:"release"`
@@ -47,9 +50,15 @@ type Revision struct {
 	// Rendered is the structured rendered release (manifests and hooks
 	// with their metadata) that rollback decodes again. Its encoding is
 	// owned by the reconciler.
-	Rendered  json.RawMessage `json:"rendered,omitempty"`
-	CreatedAt time.Time       `json:"createdAt"`
-	UpdatedAt time.Time       `json:"updatedAt"`
+	Rendered json.RawMessage `json:"rendered,omitempty"`
+	// Target is where the revision was deployed: "" (the runtime API,
+	// `up`) or TargetSystemd (`deploy --target systemd`).
+	Target string `json:"target,omitempty"`
+	// TargetConfig holds target-specific settings (e.g. the Quadlet
+	// compiler configuration), owned by that target.
+	TargetConfig json.RawMessage `json:"targetConfig,omitempty"`
+	CreatedAt    time.Time       `json:"createdAt"`
+	UpdatedAt    time.Time       `json:"updatedAt"`
 }
 
 func revKey(n int) []byte {

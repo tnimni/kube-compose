@@ -1,0 +1,31 @@
+{
+  "generation": 1,
+  "release": "demo",
+  "namespace": "default",
+  "upstreamDNS": null,
+  "adminAddr": ":19090",
+  "services": [
+    {
+      "name": "app",
+      "namespace": "default",
+      "clusterIP": "10.90.7.249",
+      "ports": [
+        {
+          "name": "http",
+          "protocol": "TCP",
+          "port": 80,
+          "targetPort": 8080
+        }
+      ],
+      "endpoints": [
+        {
+          "podID": "demo_default_app-0",
+          "podIP": "10.90.7.115",
+          "podName": "app-0"
+        }
+      ]
+    }
+  ],
+  "ingresses": [],
+  "probes": []
+}

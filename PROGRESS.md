@@ -4,7 +4,7 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 6 (`PENDING`)
+**Current phase:** 7 (`PENDING`)
 
 ## Checklist
 
@@ -61,11 +61,23 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
     `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
   - Last commit: `b158646`
 
-- [ ] **Phase 6: Systemd and Podman Quadlet compiler**
-  - Status: `PENDING`
+- [x] **Phase 6: Systemd and Podman Quadlet compiler**
+  - Status: `DONE`
   - Gate: `go test -race ./internal/runtime/quadlet/...` †
   - Also verify: golden files pass Podman's `quadlet --dryrun` with zero warnings or errors.
-  - Last commit: —
+  - Gate result (2026-11-28, macOS arm64, go1.27.4, Podman 6.2.1 / quadlet 6.2.1 in Podman Machine `kc-e2e`, systemd 262): `CGO_ENABLED=1 go test -race ./internal/runtime/quadlet/...` exit 0. `make test-quadlet` (`KC_REQUIRE_QUADLET=1`, so a missing generator fails instead of skipping) passes all 9 tests.
+    - `TestGolden` compares the units and `ctrl-config.json` of the 5 fixtures, plus an `edge` chart, with `testdata/golden/` (54 files).
+    - `TestQuadletDryRun` runs Podman's `quadlet -dryrun` (with `-user` for the rootless cases) over every golden directory. It requires exit 0, no stderr line other than "Loading source unit file", and a generated service for every unit. On macOS it runs the generator inside the running Podman Machine via `podman machine ssh`. It was also run natively on Linux: the cross-compiled test binary in the VM used `/usr/libexec/podman/quadlet`. Appending an unsupported key to a golden file makes it fail, as intended.
+    - Other tests cover ownership labels and headers on every unit, StatefulSet ordinal ordering and per-ordinal volumes, initContainer order, kc-ctrl hardening, and that no Secret value appears in any unit.
+
+    A real systemd smoke run, not part of the gate, was done in the VM (rootless user units, linger on, SELinux enforcing):
+    - `deploy --target systemd --start` of `minimal-web`, `init-and-sidecar`, `stateful-headless` and `ingress-probes` all came up. Shown working: Service DNS and VIPs, both replicas Ready in kc-ctrl, init-1 before init-2, the sidecar over `localhost`, headless DNS with both ordinals, and Ingress through published port 18080.
+    - Simulated reboot (tmpfs wiped, network removed): the `.network` unit's `systemd-prepare` rebuilt the Secret volume and env file.
+    - Upgrades: dropping a replica stopped and removed its units. A ConfigMap change restarted only the affected Pod.
+    - `--uninstall` left no containers, networks, volumes or units.
+
+    `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`, as root); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
+  - Last commit: (set after commit)
 
 - [ ] **Phase 7: Docker driver parity and production hardening**
   - Status: `PENDING`
@@ -78,7 +90,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 ## Blockers
 
 - ~~2026-11-27: `go` and `golangci-lint` missing from `PATH`.~~ Resolved 2026-11-27: both installed via Homebrew.
-- Phase 6 on macOS: the `quadlet` generator is Linux-only, so the dry run needs a Linux host or the Podman Machine VM.
+- ~~Phase 6 on macOS: the `quadlet` generator is Linux-only, so the dry run needs a Linux host or the Podman Machine VM.~~ Resolved 2026-11-28: the test finds quadlet locally (`$KC_QUADLET`, `/usr/libexec/podman/quadlet`) or, on macOS, inside the first running Podman Machine (`$KC_PODMAN_MACHINE` to pick one).
 - E2E on macOS needs a running rootless Podman Machine. Phase 4 created `kc-e2e` (`podman machine init --cpus 4 --memory 4096 --disk-size 30 kc-e2e`). Start it with `podman machine start kc-e2e`; the driver finds its API socket under `$TMPDIR/podman/`.
 
 ## Notes
@@ -119,3 +131,17 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 - Phase 5: the Podman driver reports a Pod as `Running` when Podman says `Degraded` only because completed initContainers exited 0. This applies to kc-ctrl's `net-setup` and to app initContainers. Before this, such Pods were skipped as endpoint seeds at the start of an upgrade, and `ps` showed no readiness for them.
 - Phase 5: E2E temp dirs must live under `$TMPDIR` on macOS (Podman Machine shares it; `/tmp` is not shared).
 - Phase 5 follow-ups: (1) `down` does not run `pre-delete`/`post-delete` hooks yet; they are still listed as ignored. (2) CronJobs are still skipped with a warning; PLAN.md puts their scheduling in kc-ctrl. (3) Most Phase 5 reconciler code landed in `0f00bfa` ("chore: update autopilot"), from an earlier session that stopped before the gate. Commit `b158646` adds the gate tests and fixes.
+- Phase 6: `internal/runtime/quadlet` compiles the same `runtime.PodSpec`/`VolumeSpec`/`NetworkSpec` models that the Podman driver uses. Workloads go through `reconcile.TranslatePod`, and kc-ctrl through the new shared `reconcile.CtrlPodSpec`; its hash inputs are unchanged, so running `up` releases are not replaced. Units:
+  - `<release>.network`
+  - `<release>-<claim>.volume` (PVCs, claim templates `data-db-N`) and `<release>-<pod>-<vol>.volume` (emptyDir; `medium: Memory` gives `Type=tmpfs`)
+  - `<release>-kc-ctrl.pod`/`.container`
+  - `<release>[-<ns>]-<workload>-<ordinal>.pod` plus `<…>-<container>.container`
+
+  Every unit starts with `# Generated by kube-compose for release <r>.`. `WriteUnits` only overwrites or deletes files with that header for the same release (the unit-file analog of the ownership labels). Every resource also gets `io.kube-compose.target=systemd`.
+- Phase 6: systemd addresses units by name, so Pod names are ordinal for every kind: `web-0`, `web-1` for Deployments (not `web-<hash>-<sfx>`), and a bare Pod keeps its name. Pod IPs are static, hash-preferred in `.3`-`.127`, so kc-ctrl gets a complete static `ctrl-config.json` (endpoints and probe targets) at deploy time. kc-ctrl's readiness probing still gates traffic.
+- Phase 6 deviation from PLAN.md: initContainers run as `ExecStartPost` of the `.pod` service, not `ExecStartPre`. Quadlet appends its own `podman pod create` after user `ExecStartPre` lines, so the Pod would not exist yet. A container unit's `ExecStartPre` would re-run the initContainers on every container restart. With `ExecStartPost` they run once per Pod start, in order, before any container (Quadlet orders the containers `Before=`/`After=` the Pod). A failing initContainer fails the Pod unit, which systemd retries. `.pod` units set `ExitPolicy=continue`; the default `stop` stopped the Pod as soon as the first initContainer exited (found in the real systemd run, not by the dry run).
+- Phase 6: in unit values, `$` and `%` are doubled, because Quadlet copies values into `ExecStart` verbatim and systemd would expand them. Short images are qualified the Kubernetes way (`busybox` -> `docker.io/library/busybox`), because quadlet warns on short names. Exec-form healthchecks use the JSON form `HealthCmd=["CMD",...]` (checked against Podman's parser). Pod sysctls and CPU limits go through `PodmanArgs` (quadlet has no keys for them). Containers get `TimeoutStartSec=900` (image pulls) and `TimeoutStopSec=grace+30`.
+- Phase 6: Secrets stay off the unit files. Secret volumes are materialized on tmpfs as before. Secret-derived env (secretKeyRef, envFrom secretRef, and `$(VAR)` expansions of them) goes to `<secretRoot>/<rel>/<ns>/<pod>/..env/<container>.env` (0600) via `EnvironmentFile=`/`--env-file`. Plain env stays in `Environment=`. A reboot empties tmpfs, so for releases that use Secrets the `.network` unit runs `ExecStartPre=<kube-compose> systemd-prepare <rel> --state <db>` (a hidden command). It re-materializes from the deployed revision, whose compiler `Config` is stored in the new `Revision.Target`/`TargetConfig` fields. It fails closed like `deploy`. Note: as since Phase 5, the state DB revision holds the rendered manifests, Secrets included.
+- Phase 6: `deploy <chart> --target systemd` writes to `/etc/containers/systemd` (root) or `$XDG_CONFIG_HOME/containers/systemd`, then runs `systemctl [--user] daemon-reload`. `--output-dir` only writes, unless `--daemon-reload` is given. `--start` starts every Pod (kc-ctrl first) and restarts those whose units changed, and Pods whose units were removed are stopped. Subnet and VIP mode are reused from the previous revision, and VIPs come from the state DB, so IPs stay stable. With a reachable Podman API, host detection uses it; otherwise it reads `/proc` and `/sys`. Privileged Ingress ports are checked up front with the sysctl hint. `deploy --target systemd --uninstall <rel>` stops apps, then kc-ctrl, network and volumes, removes the owned units, runs daemon-reload and reset-failed, removes the materialized and ctrl files, and removes owned emptyDir volumes and the network through the API (PVCs only with `--volumes`). `up`, `rollback` and `down` refuse systemd releases (`reconcile.ErrSystemdRelease`), and `deploy` refuses releases deployed with `up`.
+- Phase 6: `KUBE_COMPOSE_DATA_DIR` relocates the data directory and state DB for every command (the CLI test uses it so it never writes `/var/lib` as root).
+- Phase 6 follow-ups: (1) Helm hooks and Jobs are not compiled into units; `deploy` prints them as skipped. Hooks would need run-once semantics across reboots. (2) CronJobs are still unscheduled (kc-ctrl). (3) The init and kc-ctrl container units carry no `--dev-mount` (a dev-only flag).

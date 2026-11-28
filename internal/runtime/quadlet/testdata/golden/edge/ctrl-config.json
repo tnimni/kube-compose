@@ -1,0 +1,10 @@
+{
+  "generation": 1,
+  "release": "demo",
+  "namespace": "default",
+  "upstreamDNS": null,
+  "adminAddr": ":19090",
+  "services": [],
+  "ingresses": [],
+  "probes": []
+}

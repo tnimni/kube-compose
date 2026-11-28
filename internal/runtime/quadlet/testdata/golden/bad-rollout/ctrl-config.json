@@ -1,0 +1,85 @@
+{
+  "generation": 1,
+  "release": "demo",
+  "namespace": "default",
+  "upstreamDNS": null,
+  "adminAddr": ":19090",
+  "services": [
+    {
+      "name": "bad",
+      "namespace": "default",
+      "clusterIP": "10.90.7.201",
+      "ports": [
+        {
+          "name": "http",
+          "protocol": "TCP",
+          "port": 80,
+          "targetPort": 8080
+        }
+      ],
+      "endpoints": [
+        {
+          "podID": "demo_default_bad-0",
+          "podIP": "10.90.7.77",
+          "podName": "bad-0"
+        },
+        {
+          "podID": "demo_default_bad-1",
+          "podIP": "10.90.7.121",
+          "podName": "bad-1"
+        }
+      ]
+    }
+  ],
+  "ingresses": [
+    {
+      "name": "bad",
+      "namespace": "default",
+      "tlsEnabled": false,
+      "tlsMode": "",
+      "rules": [
+        {
+          "host": "bad.localtest.me",
+          "path": "/",
+          "pathType": "Prefix",
+          "serviceName": "bad",
+          "servicePort": 80
+        }
+      ]
+    }
+  ],
+  "probes": [
+    {
+      "podID": "demo_default_bad-0",
+      "podIP": "10.90.7.77",
+      "containerName": "app",
+      "readiness": {
+        "type": "httpGet",
+        "port": 8080,
+        "path": "/readyz",
+        "scheme": "HTTP",
+        "initialDelaySeconds": 0,
+        "periodSeconds": 1,
+        "timeoutSeconds": 1,
+        "successThreshold": 1,
+        "failureThreshold": 3
+      }
+    },
+    {
+      "podID": "demo_default_bad-1",
+      "podIP": "10.90.7.121",
+      "containerName": "app",
+      "readiness": {
+        "type": "httpGet",
+        "port": 8080,
+        "path": "/readyz",
+        "scheme": "HTTP",
+        "initialDelaySeconds": 0,
+        "periodSeconds": 1,
+        "timeoutSeconds": 1,
+        "successThreshold": 1,
+        "failureThreshold": 3
+      }
+    }
+  ]
+}

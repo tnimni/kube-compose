@@ -21,7 +21,7 @@ CONTAINER_ENGINE  ?= $(shell { podman info >/dev/null 2>&1 && command -v podman;
 
 RUNTIME ?= podman
 
-.PHONY: all build check-static build-ctrl-image lint test-unit test-race test-e2e tidy clean
+.PHONY: all build check-static build-ctrl-image lint test-unit test-race test-quadlet test-e2e tidy clean
 
 all: build
 
@@ -62,6 +62,12 @@ test-unit:
 
 test-race:
 	CGO_ENABLED=1 $(GO) test -race ./...
+
+# Quadlet golden files plus Podman's own `quadlet -dryrun` (local, or the
+# running Podman Machine on macOS). Fails instead of skipping when no
+# quadlet generator is available.
+test-quadlet:
+	KC_REQUIRE_QUADLET=1 CGO_ENABLED=1 $(GO) test -race -count=1 -v ./internal/runtime/quadlet/...
 
 # Real-runtime suites. The kc-ctrl image is built into the selected
 # runtime's own image store first (Podman Machine on macOS).

@@ -367,7 +367,7 @@ func TestWriteCtrlConfigAtomic(t *testing.T) {
 	if err := WriteCtrlConfig(dir, cfg); err != nil {
 		t.Fatal(err)
 	}
-	gen, err := readGeneration(filepath.Join(dir, "ctrl-config.json"))
+	gen, err := ReadGeneration(filepath.Join(dir, "ctrl-config.json"))
 	if err != nil || gen != 7 {
 		t.Fatalf("generation %d %v", gen, err)
 	}

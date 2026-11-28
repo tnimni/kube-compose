@@ -17,8 +17,6 @@ import (
 	"sync"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
-
 	"github.com/kube-compose/kube-compose/internal/ctrl/status"
 	"github.com/kube-compose/kube-compose/internal/helm"
 	"github.com/kube-compose/kube-compose/internal/k8s"
@@ -192,12 +190,15 @@ func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 		return nil, err
 	}
 	defer func() { _ = lock.Unlock() }()
+	if err := CheckRuntimeTarget(d.opts.Store, rel.Name); err != nil {
+		return nil, err
+	}
 	if in.Atomic {
 		in.Wait = true
 	}
 
 	prev, prevErr := d.opts.Store.DeployedRevision(rel.Name)
-	rev, err := d.opts.Store.CreateRevision(d.revision(in))
+	rev, err := d.opts.Store.CreateRevision(NewRevision(in))
 	if err != nil {
 		return nil, err
 	}
@@ -243,7 +244,26 @@ func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 	return nil, fmt.Errorf("%w (uninstalled): %w", ErrRolledBack, err)
 }
 
-func (d *Deployer) revision(in *Input) state.Revision {
+// ErrSystemdRelease is returned when a runtime-API command targets a
+// release deployed as systemd Quadlet units.
+var ErrSystemdRelease = errors.New("release is deployed as systemd units")
+
+// CheckRuntimeTarget fails when release is deployed with
+// `deploy --target systemd`: systemd owns its Pods and would restart
+// whatever up, rollback or down changed.
+func CheckRuntimeTarget(store *state.Store, release string) error {
+	rev, err := store.DeployedRevision(release)
+	if err != nil || rev.Target != state.TargetSystemd {
+		return nil //nolint:nilerr // no deployed revision: nothing to protect
+	}
+	return fmt.Errorf("%w: %s (revision %d) is managed by systemd; use `kube-compose deploy --target systemd` "+
+		"to change it or `kube-compose deploy --target systemd --uninstall %s` to remove it", ErrSystemdRelease, release, rev.Number, release)
+}
+
+// NewRevision builds the pending revision record of a rendered release:
+// chart metadata, values, manifests, spec hashes and the structured
+// render that rollback and systemd-prepare decode again.
+func NewRevision(in *Input) state.Revision {
 	r := in.Rendered
 	rev := state.Revision{Release: in.Release.Name, Namespace: in.Release.Namespace, Status: state.StatusPendingInstall}
 	if in.Upgrade {
@@ -318,7 +338,7 @@ func (d *Deployer) up(ctx context.Context, in *Input) (*Result, error) {
 		Warn:         func(msg string, args ...any) { d.log.Warn(msg, args...) },
 	}
 	s.cfgDir = filepath.Join(d.opts.CtrlConfigRoot, rel.Name)
-	if s.gen, err = readGeneration(filepath.Join(s.cfgDir, ctrlv1.ConfigFileName)); err != nil {
+	if s.gen, err = ReadGeneration(filepath.Join(s.cfgDir, ctrlv1.ConfigFileName)); err != nil {
 		return nil, err
 	}
 	diff, err := ComputeDiff(rel, in.Plan, existing, d.opts.DevMounts)
@@ -430,13 +450,7 @@ func (d *Deployer) ensureNetwork(ctx context.Context, rel *k8s.Release, caps run
 }
 
 func (d *Deployer) allocateVIPs(rel *k8s.Release, l *Layout) (map[string]netip.Addr, error) {
-	var svcKeys []string
-	for _, o := range rel.Objects {
-		if svc, ok := o.Obj.(*corev1.Service); ok && !IsHeadless(svc) {
-			svcKeys = append(svcKeys, ServiceKey(o.Namespace, o.Name))
-		}
-	}
-	vips, err := d.opts.Store.AllocateVIPs(rel.Name, l.ServiceCIDR.String(), svcKeys)
+	vips, err := d.opts.Store.AllocateVIPs(rel.Name, l.ServiceCIDR.String(), ServiceKeys(rel))
 	if errors.Is(err, state.ErrCIDRChanged) {
 		return nil, fmt.Errorf("%w: release %s has Service IPs from another CIDR (VIP mode changed?); "+
 			"run `kube-compose down %s` first", err, rel.Name, rel.Name)
@@ -504,24 +518,57 @@ func CheckHostPorts(caps runtime.Capabilities, ports ...int32) error {
 }
 
 func (s *session) ctrlSpec() runtime.PodSpec {
-	l, rel := s.layout, s.in.Release
-	hash := k8s.ShortHash(hashJSON([]any{s.d.opts.CtrlImage, l, s.cfgDir, s.ingress}))
+	return CtrlPodSpec(CtrlPodInput{
+		Release: s.in.Release.Name, Namespace: s.in.Release.Namespace, Layout: s.layout,
+		Image: s.d.opts.CtrlImage, ConfigDir: s.cfgDir, Ingress: s.ingress, SELinux: s.env.SELinux,
+	})
+}
+
+// CtrlPodInput parameterizes the kc-ctrl Pod of a release.
+type CtrlPodInput struct {
+	Release   string
+	Namespace string
+	Layout    *Layout
+	Image     string
+	// ConfigDir is the host directory holding ctrl-config.json, mounted
+	// read-only at /etc/kc-ctrl/config.
+	ConfigDir string
+	// Ingress are the published HTTP and HTTPS host ports (0 = none).
+	Ingress [2]int32
+	SELinux bool
+	// ExtraLabels are added to the Pod labels (not to the spec hash).
+	ExtraLabels map[string]string
+}
+
+// CtrlPodSpec returns the kc-ctrl Pod: a net-setup initContainer that
+// installs the Service IP route or secondary IPs with only CAP_NET_ADMIN,
+// then kc-ctrl itself as UID 65532 with a read-only root filesystem, all
+// capabilities dropped, no runtime socket and a native healthcheck that
+// restarts it.
+func CtrlPodSpec(in CtrlPodInput) runtime.PodSpec {
+	l := in.Layout
+	hash := k8s.ShortHash(hashJSON([]any{in.Image, l, in.ConfigDir, in.Ingress}))
 	labels := runtime.MergeLabels(
-		runtime.OwnerLabels(rel.Name, rel.Namespace, "ctrl/"+CtrlPodName, hash),
+		runtime.OwnerLabels(in.Release, in.Namespace, "ctrl/"+CtrlPodName, hash),
 		map[string]string{runtime.LabelRole: "ctrl", runtime.LabelPod: CtrlPodName},
+		in.ExtraLabels,
 	)
 	var ports []runtime.PortMapping
-	if p := s.ingress[0]; p > 0 {
+	if p := in.Ingress[0]; p > 0 {
 		labels[LabelIngressHTTPPort] = strconv.Itoa(int(p))
 		ports = append(ports, runtime.PortMapping{HostPort: p, ContainerPort: ctrlIngressHTTPPort, Protocol: "TCP"})
 	}
-	if p := s.ingress[1]; p > 0 {
+	if p := in.Ingress[1]; p > 0 {
 		labels[LabelIngressHTTPSPort] = strconv.Itoa(int(p))
 		ports = append(ports, runtime.PortMapping{HostPort: p, ContainerPort: ctrlIngressHTTPSPort, Protocol: "TCP"})
 	}
-	img := s.d.opts.CtrlImage
+	img := in.Image
+	label := ""
+	if in.SELinux {
+		label = "Z"
+	}
 	return runtime.PodSpec{
-		Name:          RuntimeName(rel.Name, rel.Namespace, CtrlPodName),
+		Name:          RuntimeName(in.Release, in.Namespace, CtrlPodName),
 		Hostname:      CtrlPodName,
 		Network:       l.Network,
 		StaticIP:      l.CtrlIP.String(),
@@ -543,8 +590,8 @@ func (s *session) ctrlSpec() runtime.PodSpec {
 			Args:       []string{"-admin-addr", CtrlAdminAddr},
 			PullPolicy: "IfNotPresent",
 			Mounts: []runtime.Mount{{
-				Type: runtime.MountBind, Source: s.cfgDir, Destination: ctrlv1.ConfigDir, ReadOnly: true,
-				SELinuxLabel: selinux(s.env, "Z"),
+				Type: runtime.MountBind, Source: in.ConfigDir, Destination: ctrlv1.ConfigDir, ReadOnly: true,
+				SELinuxLabel: label,
 			}},
 			Security: runtime.SecurityContext{
 				User: "65532:65532", ReadOnlyRootFilesystem: true, CapDrop: []string{"ALL"}, NoNewPrivileges: true,
@@ -722,7 +769,9 @@ func (s *session) waitAllReady(ctx context.Context) error {
 
 // ---- config ----
 
-func readGeneration(path string) (int64, error) {
+// ReadGeneration returns the generation of the kc-ctrl config at path,
+// or 0 when it does not exist or cannot be parsed.
+func ReadGeneration(path string) (int64, error) {
 	b, err := os.ReadFile(path) //nolint:gosec // path is under the kube-compose state directory
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, nil
@@ -946,6 +995,9 @@ func (d *Deployer) Down(ctx context.Context, release string, opts DownOptions) e
 		return err
 	}
 	defer func() { _ = lock.Unlock() }()
+	if err := CheckRuntimeTarget(d.opts.Store, release); err != nil {
+		return err
+	}
 	if err := d.down(ctx, release, opts); err != nil {
 		return err
 	}

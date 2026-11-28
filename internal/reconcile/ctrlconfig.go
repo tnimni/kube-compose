@@ -43,6 +43,18 @@ func (in *CtrlInput) warn(msg string, args ...any) {
 // ServiceKey is the VIP allocation key of a Service.
 func ServiceKey(namespace, name string) string { return namespace + "/" + name }
 
+// ServiceKeys returns the VIP allocation keys of a release's
+// non-headless Services.
+func ServiceKeys(rel *k8s.Release) []string {
+	var out []string
+	for _, o := range rel.Objects {
+		if svc, ok := o.Obj.(*corev1.Service); ok && !IsHeadless(svc) {
+			out = append(out, ServiceKey(o.Namespace, o.Name))
+		}
+	}
+	return out
+}
+
 // IsHeadless reports whether a Service has clusterIP: None.
 func IsHeadless(svc *corev1.Service) bool { return svc.Spec.ClusterIP == corev1.ClusterIPNone }
 

@@ -1,0 +1,124 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: creds
+stringData:
+  password: s3cr3t-P@ss
+  token: tok-$(not-expanded)-42
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: settings
+data:
+  LEVEL: debug
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: shared
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+    spec:
+      containers:
+        - name: main
+          image: {{ .Values.image }}
+          workingDir: /srv
+          command: ["sh", "-c"]
+          args:
+            - |
+              echo "home=$HOME pct=100% quote='x' \back"
+              exec sleep 3600
+          envFrom:
+            - configMapRef: {name: settings}
+            - secretRef: {name: creds}
+              prefix: CREDS_
+          env:
+            - name: PASSWORD
+              valueFrom:
+                secretKeyRef: {name: creds, key: password}
+            - name: DSN
+              value: "user:$(PASSWORD)@db"
+            - name: LITERAL
+              value: "cost $5 and 50% off"
+          ports:
+            - containerPort: 9000
+              hostPort: 19000
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "test -e /srv"]
+            periodSeconds: 7
+          securityContext:
+            capabilities:
+              add: ["NET_BIND_SERVICE"]
+              drop: ["ALL"]
+            seccompProfile:
+              type: Unconfined
+          volumeMounts:
+            - name: data
+              mountPath: /srv/data
+              subPath: worker
+            - name: scratch
+              mountPath: /scratch
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: shared}
+        - name: scratch
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: oneoff
+  labels: {app: oneoff}
+spec:
+  restartPolicy: OnFailure
+  containers:
+    - name: app
+      image: quay.io/prometheus/busybox:latest
+      command: ["sleep", "60"]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: report
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: report
+          image: {{ .Values.image }}
+          command: ["true"]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  annotations:
+    helm.sh/hook: pre-install
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: {{ .Values.image }}
+          command: ["true"]
