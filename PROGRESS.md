@@ -89,7 +89,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
     - New `TestInterruptAndLockContention`: while an upgrade waits on a never-ready surge Pod, `down` fails at once with the lock holder and the `--lock-timeout` hint. SIGINT then exits 130, removes the surge Pod, keeps the serving Pods, records the revision as failed ("interrupted") and releases the lock, so the next `up` succeeds.
 
     `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`, as root); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0; `kube-compose doctor` runs against both runtimes.
-  - Last commit: see the `feat(phase-7)` commit; its SHA is recorded by the follow-up `chore` commit.
+  - Last commit: `9f5031b`
 
 † PLAN.md states these gates in prose only. The command was derived here, and the Makefile and tests must make it cover the full assertion (including the `RUNTIME` variable in Phase 7).
 
