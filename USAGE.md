@@ -41,9 +41,9 @@ published image. The example `make` targets build and use a local image with
 `LOCAL_CTRL=1`.
 
 To publish a new version, raise `CTRL_VERSION` in the `Makefile` and
-`CtrlImage` in `internal/version`, log in with `podman login docker.io`, then run
-`make push-ctrl-image`. `make release-binaries` builds the archives of the
-matching GitHub release.
+`CtrlImage` in `internal/version`, then push a release tag (see the
+[README](README.md#releasing)). To publish by hand, log in with
+`podman login docker.io` and run `make push-ctrl-image`.
 
 ## Quick start
 

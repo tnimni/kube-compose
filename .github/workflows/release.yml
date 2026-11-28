@@ -1,10 +1,14 @@
-# Publishes a GitHub release with the kube-compose archives when a version
-# tag is pushed:
+# Publishes the kc-ctrl image and a GitHub release with the kube-compose
+# archives when a version tag is pushed:
 #
 #   git tag v0.0.2-beta && git push origin v0.0.2-beta
 #
-# Tags with a suffix (-beta, -rc.1) become pre-releases. The kc-ctrl image is
-# not built here: publish it first with `make push-ctrl-image`.
+# Tags with a suffix (-beta, -rc.1) become pre-releases.
+#
+# The image tag is CTRL_VERSION in the Makefile, not the release tag. It is
+# built and pushed only if Docker Hub does not have it, so published tags are
+# never overwritten: raise CTRL_VERSION when kc-ctrl changes. Needs the
+# repository secrets DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (Read & Write).
 name: Release
 
 on:
@@ -18,13 +22,10 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
-  publish:
-    name: Publish the release
-    needs: ci
+  tag:
+    name: Check the tag
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
+    timeout-minutes: 5
     steps:
       - name: Check the tag
         run: |
@@ -32,6 +33,58 @@ jobs:
             echo "::error::tag must look like v1.2.3 or v1.2.3-beta"
             exit 1
           fi
+
+  image:
+    name: Publish the kc-ctrl image
+    needs: [tag, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Logging in on every release finds an expired token before it is needed.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Only a definite "not found" leads to a push.
+      - name: Look for the image on Docker Hub
+        id: hub
+        run: |
+          image=$(make -s print-ctrl-image)
+          path=${image#docker.io/}
+          code=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' \
+            "https://hub.docker.com/v2/repositories/${path%:*}/tags/${path##*:}")
+          case "$code" in
+            200)
+              echo "published=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::$image is already published and is not rebuilt"
+              ;;
+            404) echo "published=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::Docker Hub answered HTTP $code for $image"
+              exit 1
+              ;;
+          esac
+
+      # The build cross-compiles, so no emulator is needed for arm64.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.hub.outputs.published == 'false'
+      - name: Build and push it
+        if: steps.hub.outputs.published == 'false'
+        run: make push-ctrl-image CONTAINER_ENGINE=docker
+
+  publish:
+    name: Publish the release
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -44,7 +97,7 @@ jobs:
         run: |
           image=$(make -s print-ctrl-image)
           if ! docker manifest inspect "$image" > /dev/null; then
-            echo "::error::$image is not published; run make push-ctrl-image first"
+            echo "::error::$image is not on Docker Hub"
             exit 1
           fi
 

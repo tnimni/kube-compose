@@ -186,10 +186,11 @@ git tag v0.0.2-beta
 git push origin v0.0.2-beta
 ```
 
-If `kc-ctrl` changed, first raise `CTRL_VERSION` in the `Makefile` and
-`CtrlImage` in `internal/version`, then run `make push-ctrl-image`. The release
-fails if that image is not on Docker Hub. End-to-end tests do not run in GitHub
-Actions.
+The release also publishes `kc-ctrl` to Docker Hub when the version in the
+`Makefile` is not there yet. If `kc-ctrl` changed, raise `CTRL_VERSION` in the
+`Makefile` and `CtrlImage` in `internal/version` before tagging; otherwise the
+published image is kept. This needs the repository secrets `DOCKERHUB_USERNAME`
+and `DOCKERHUB_TOKEN`. End-to-end tests do not run in GitHub Actions.
 
 ### Documents
 
