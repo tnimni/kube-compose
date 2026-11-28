@@ -59,7 +59,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
     - `TestBadRolloutAtomic`: `up --atomic` with a never-ready readiness probe failed after progressDeadlineSeconds (30s) and rolled back. History was `1:superseded,2:failed,3:deployed` ("Rollback to 1"), and the error names the unready Pod. Under 10 req/s, 561/561 responses were HTTP 200 and all came from v1 (the surge Pod got no traffic). The surge Pod was removed, and the revision 1 Pods were untouched (same IDs, Ready). `rollback <rel> 1` then deployed revision 4 without replacing Pods.
 
     `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
-  - Last commit: —
+  - Last commit: `b158646`
 
 - [ ] **Phase 6: Systemd and Podman Quadlet compiler**
   - Status: `PENDING`
@@ -118,4 +118,4 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 - Phase 5: kube-compose reads kc-ctrl `/status` during waits from one `kc-ctrl -status -watch <interval>` exec per session, a JSON line per interval. The stream exits on stdin EOF, on a broken stdout, or after `-watch-for` (5m). If the stream is silent, kube-compose falls back to one-shot execs (e.g. an older kc-ctrl image). Reason: Podman keeps a conmon process alive for `exit_command_delay` (300s) after every exec. Polling every 250ms piled up about 2,300 conmons and got the rootless Podman service OOM-killed in the 4 GiB VM. The driver also removes finished exec sessions (`POST /exec/{id}/remove`). Otherwise they accumulate on the container until removal.
 - Phase 5: the Podman driver reports a Pod as `Running` when Podman says `Degraded` only because completed initContainers exited 0. This applies to kc-ctrl's `net-setup` and to app initContainers. Before this, such Pods were skipped as endpoint seeds at the start of an upgrade, and `ps` showed no readiness for them.
 - Phase 5: E2E temp dirs must live under `$TMPDIR` on macOS (Podman Machine shares it; `/tmp` is not shared).
-- Phase 5 follow-ups: (1) `down` does not run `pre-delete`/`post-delete` hooks yet; they are still listed as ignored. (2) CronJobs are still skipped with a warning; PLAN.md puts their scheduling in kc-ctrl. (3) Most Phase 5 reconciler code landed in `0f00bfa` ("chore: update autopilot"), from an earlier session that stopped before the gate. The phase commit below adds the gate tests and fixes.
+- Phase 5 follow-ups: (1) `down` does not run `pre-delete`/`post-delete` hooks yet; they are still listed as ignored. (2) CronJobs are still skipped with a warning; PLAN.md puts their scheduling in kc-ctrl. (3) Most Phase 5 reconciler code landed in `0f00bfa` ("chore: update autopilot"), from an earlier session that stopped before the gate. Commit `b158646` adds the gate tests and fixes.
