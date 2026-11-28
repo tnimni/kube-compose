@@ -1,6 +1,7 @@
 package reconcile
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/kube-compose/kube-compose/internal/ctrl/status"
 	"github.com/kube-compose/kube-compose/internal/runtime"
@@ -42,6 +44,10 @@ type fakeRuntime struct {
 	applied *ctrlv1.Config
 	// violations collects broken invariants.
 	violations []string
+	// execs counts one-shot `kc-ctrl -status` execs, watches streams.
+	execs, watches int
+	// noWatch makes `-watch` fail like a kc-ctrl image without it.
+	noWatch bool
 }
 
 type fakePod struct {
@@ -276,9 +282,52 @@ func (f *fakeRuntime) StreamLogs(context.Context, string, string, runtime.LogOpt
 }
 
 // Exec answers `kc-ctrl -status` from the published config.
-func (f *fakeRuntime) Exec(_ context.Context, id, _ string, cmd []string, opts runtime.ExecOpts) (int, error) {
+func (f *fakeRuntime) Exec(ctx context.Context, id, ctr string, cmd []string, opts runtime.ExecOpts) (int, error) {
+	if !contains(cmd, "-watch") {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.execs++
+		return f.statusLocked(id, cmd, opts.Stdout)
+	}
+	// `kc-ctrl -status -watch`: one report per line until stdin closes.
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.watches++
+	noWatch := f.noWatch
+	f.mu.Unlock()
+	if noWatch {
+		// An older kc-ctrl: flag parsing fails.
+		return 2, nil
+	}
+	eof := make(chan struct{})
+	go func() {
+		if opts.Stdin != nil {
+			_, _ = io.Copy(io.Discard, opts.Stdin)
+		}
+		close(eof)
+	}()
+	for {
+		var line bytes.Buffer
+		f.mu.Lock()
+		code, err := f.statusLocked(id, cmd, &line)
+		f.mu.Unlock()
+		if err != nil || code != 0 {
+			return code, err
+		}
+		if _, err := opts.Stdout.Write(line.Bytes()); err != nil {
+			return 1, nil
+		}
+		select {
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		case <-eof:
+			return 0, nil
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+// statusLocked answers `kc-ctrl -status` once; f.mu must be held.
+func (f *fakeRuntime) statusLocked(id string, cmd []string, stdout io.Writer) (int, error) {
 	p := f.find(id)
 	if p == nil {
 		return -1, runtime.ErrNotFound
@@ -290,9 +339,9 @@ func (f *fakeRuntime) Exec(_ context.Context, id, _ string, cmd []string, opts r
 		return -1, fmt.Errorf("kc-ctrl is not running")
 	}
 	dir := p.spec.Containers[0].Mounts[0].Source
-	b, err := os.ReadFile(filepath.Join(dir, ctrlv1.ConfigFileName))
+	b, err := os.ReadFile(filepath.Join(dir, ctrlv1.ConfigFileName)) //nolint:gosec // test fake reading its own temp dir
 	if err != nil {
-		return 1, nil
+		return 1, nil //nolint:nilerr // like kc-ctrl, exit 1 without a config
 	}
 	var cfg ctrlv1.Config
 	if err := json.Unmarshal(b, &cfg); err != nil {
@@ -328,7 +377,7 @@ func (f *fakeRuntime) Exec(_ context.Context, id, _ string, cmd []string, opts r
 	}
 	c := cfg
 	f.applied = &c
-	_ = json.NewEncoder(opts.Stdout).Encode(rep)
+	_ = json.NewEncoder(stdout).Encode(rep)
 	return 0, nil
 }
 

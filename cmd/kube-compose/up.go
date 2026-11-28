@@ -80,6 +80,9 @@ type deployFlags struct {
 	strict      bool
 	ingressHTTP int32
 	ingressTLS  int32
+	// ingressFlags is the flag set holding the Ingress port flags, to
+	// tell an explicit 0 from "not given".
+	ingressFlags *pflag.FlagSet
 }
 
 func (f *deployFlags) register(fs *pflag.FlagSet) {
@@ -92,8 +95,23 @@ func (f *deployFlags) register(fs *pflag.FlagSet) {
 }
 
 func (f *deployFlags) registerIngress(fs *pflag.FlagSet) {
-	fs.Int32Var(&f.ingressHTTP, "ingress-http-port", 0, "publish kc-ctrl's HTTP Ingress on this host port (0 = not published)")
-	fs.Int32Var(&f.ingressTLS, "ingress-https-port", 0, "publish kc-ctrl's HTTPS Ingress on this host port (0 = not published)")
+	f.ingressFlags = fs
+	fs.Int32Var(&f.ingressHTTP, "ingress-http-port", 0,
+		"publish kc-ctrl's HTTP Ingress on this host port (0 = not published; default: keep the running release's port)")
+	fs.Int32Var(&f.ingressTLS, "ingress-https-port", 0,
+		"publish kc-ctrl's HTTPS Ingress on this host port (0 = not published; default: keep the running release's port)")
+}
+
+// ingressPorts returns the Ingress host ports for reconcile.Options;
+// a flag that was not given keeps the running kc-ctrl's port.
+func (f *deployFlags) ingressPorts() (int32, int32) {
+	port := func(name string, v int32) int32 {
+		if f.ingressFlags != nil && !f.ingressFlags.Changed(name) {
+			return reconcile.IngressPortKeep
+		}
+		return v
+	}
+	return port("ingress-http-port", f.ingressHTTP), port("ingress-https-port", f.ingressTLS)
 }
 
 // openDriver connects to the selected runtime.
@@ -113,16 +131,8 @@ func openStore() (*state.Store, error) {
 	return state.Open(dbPath, state.Options{})
 }
 
-// deployerOption adjusts reconcile.Options.
-type deployerOption func(*reconcile.Options)
-
-// withInheritIngress keeps the running kc-ctrl's Ingress host ports.
-func withInheritIngress() deployerOption {
-	return func(o *reconcile.Options) { o.InheritIngressPorts = true }
-}
-
 // newDeployer builds a Deployer for the selected runtime.
-func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer, extra ...deployerOption) (*reconcile.Deployer, error) {
+func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer) (*reconcile.Deployer, error) {
 	drv, err := rf.openDriver()
 	if err != nil {
 		return nil, err
@@ -146,7 +156,7 @@ func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer, extra ...depl
 		CtrlConfigRoot: filepath.Join(data, "ctrl"), Timeout: rf.timeout, Logger: slog.Default(), Out: out,
 	}
 	if df != nil {
-		opts.IngressHTTPPort, opts.IngressHTTPSPort = df.ingressHTTP, df.ingressTLS
+		opts.IngressHTTPPort, opts.IngressHTTPSPort = df.ingressPorts()
 	}
 	if df != nil && df.vipMode != "" {
 		opts.VIPMode = reconcile.VIPMode(df.vipMode)
@@ -165,9 +175,6 @@ func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer, extra ...depl
 			}
 			opts.DevMounts = append(opts.DevMounts, dm)
 		}
-	}
-	for _, fn := range extra {
-		fn(&opts)
 	}
 	return reconcile.New(opts)
 }
@@ -285,8 +292,8 @@ func runUp(ctx context.Context, out, errOut io.Writer, ref string, cf *chartFlag
 	}
 	fmt.Fprintf(out, "release %s revision %d deployed: %d pods, kc-ctrl %s\n",
 		l.release.Name, res.Revision, len(res.Pods), res.Layout.CtrlIP)
-	if df.ingressHTTP > 0 || df.ingressTLS > 0 {
-		fmt.Fprintf(out, "ingress published on host ports http=%d https=%d\n", df.ingressHTTP, df.ingressTLS)
+	if p := res.IngressPorts; p[0] > 0 || p[1] > 0 {
+		fmt.Fprintf(out, "ingress published on host ports http=%d https=%d\n", p[0], p[1])
 	}
 	return nil
 }

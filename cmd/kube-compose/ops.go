@@ -256,7 +256,7 @@ running kc-ctrl are kept unless overridden.`,
 				}
 				to = n
 			}
-			dep, err := newDeployer(&rf, &df, cmd.OutOrStdout(), withInheritIngress())
+			dep, err := newDeployer(&rf, &df, cmd.OutOrStdout())
 			if err != nil {
 				return err
 			}
@@ -485,21 +485,17 @@ type prefixWriter struct {
 
 func (w *prefixWriter) Write(p []byte) (int, error) {
 	w.buf.Write(p)
-	for {
-		line, err := w.buf.ReadBytes('\n')
-		if err != nil {
-			// Incomplete line: keep it for the next write.
-			w.buf.Reset()
-			w.buf.Write(line)
-			return len(p), nil
-		}
+	// An incomplete last line stays buffered for the next write.
+	for i := bytes.IndexByte(w.buf.Bytes(), '\n'); i >= 0; i = bytes.IndexByte(w.buf.Bytes(), '\n') {
+		line := w.buf.Next(i + 1)
 		w.mu.Lock()
-		_, werr := fmt.Fprintf(w.out, "%s%s", w.prefix, line)
+		_, err := fmt.Fprintf(w.out, "%s%s", w.prefix, line)
 		w.mu.Unlock()
-		if werr != nil {
-			return 0, werr
+		if err != nil {
+			return 0, err
 		}
 	}
+	return len(p), nil
 }
 
 func (w *prefixWriter) Flush() {
@@ -548,7 +544,7 @@ Lines are prefixed with [pod/container] when several Pods match.`,
 			var wg sync.WaitGroup
 			for i, p := range pods {
 				stream := func() {
-					var w io.Writer = out
+					var w io.Writer
 					var pw *prefixWriter
 					if multi {
 						c := container
@@ -572,11 +568,11 @@ Lines are prefixed with [pod/container] when several Pods match.`,
 				}
 			}
 			wg.Wait()
-			err = errors.Join(errs...)
 			if follow && ctx.Err() != nil {
-				return nil
+				return nil //nolint:nilerr // interrupted while following: a normal exit
+
 			}
-			return err
+			return errors.Join(errs...)
 		},
 	}
 	rf.register(cmd.Flags())

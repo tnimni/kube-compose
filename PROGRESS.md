@@ -4,7 +4,7 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 5 (`IN_PROGRESS`)
+**Current phase:** 6 (`PENDING`)
 
 ## Checklist
 
@@ -50,10 +50,15 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
     Every test asserts that each pod, container, network and volume carries all five ownership labels, and that `down --volumes` leaves nothing behind. `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
   - Last commit: `78c7341`
 
-- [ ] **Phase 5: Reconciler, hooks, zero-downtime rollouts and CLI UX**
-  - Status: `IN_PROGRESS`
+- [x] **Phase 5: Reconciler, hooks, zero-downtime rollouts and CLI UX**
+  - Status: `DONE`
   - Gate: `make test-e2e` †
   - Also verify: `ingress-probes` upgrade at 10 req/s has 0 HTTP 5xx; `bad-rollout --atomic` returns to revision 1 with healthy traffic.
+  - Gate result (2026-11-28, macOS arm64, go1.27.4, rootless Podman 6.2.1 in Podman Machine `kc-e2e`): `make test-e2e` (RUNTIME=podman) exit 0. All 7 tests pass in 249s: the 5 Phase 4 tests plus 2 new ones in `test/e2e/rollout_test.go`. Load is sent from the host through kc-ctrl's published Ingress port, a fresh connection per request.
+    - `TestIngressProbesRollout`: a rolling upgrade (`appVersion=v2`, maxSurge 1 / maxUnavailable 0) under 10 req/s got 622/622 HTTP 200, 0 5xx and 0 transport errors, with traffic moving v1 -> v2. pre-upgrade hooks ran migrate (-5) before seed (5); `api-migrate` (before-hook-creation) was kept and `api-seed` (hook-succeeded) deleted. kc-ctrl was kept across the upgrade even though the Ingress port flag was not repeated. Both new Pods were Ready in kc-ctrl, history was `1:superseded,2:deployed`, and `diff` showed nothing left to change.
+    - `TestBadRolloutAtomic`: `up --atomic` with a never-ready readiness probe failed after progressDeadlineSeconds (30s) and rolled back. History was `1:superseded,2:failed,3:deployed` ("Rollback to 1"), and the error names the unready Pod. Under 10 req/s, 561/561 responses were HTTP 200 and all came from v1 (the surge Pod got no traffic). The surge Pod was removed, and the revision 1 Pods were untouched (same IDs, Ready). `rollback <rel> 1` then deployed revision 4 without replacing Pods.
+
+    `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
   - Last commit: —
 
 - [ ] **Phase 6: Systemd and Podman Quadlet compiler**
@@ -108,3 +113,9 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 - Phase 4: `up` and `down` are minimal; Phase 5 owns diff, rolling updates and full hook semantics. `up` keeps Pods whose name and spec hash are unchanged, replaces the rest (create the new Pod, then remove the old one), removes Pods that left the chart, and runs Jobs and hooks synchronously (`backoffLimit` retries, Pod removed afterwards). `down` removes Pods (kc-ctrl last), emptyDir volumes, the network and the materialized and ctrl dirs, keeps PVC volumes unless `--volumes`, and prunes VIPs. CronJobs are skipped with a warning. `UnprivilegedPortStart` is -1 (unknown) for remote engines such as Podman Machine.
 - Phase 4: `make build-ctrl-image` now measures size with `create` plus `export` of the rootfs, because `build --output` is unsupported on remote Podman. It works on both Podman and Docker.
 - Phase 4 follow-up: after a full Pod restart (e.g. a VM reboot through `podman-restart`), the kc-ctrl `net-setup` init container does not re-run on its own. `up` re-runs it through `StartPod`.
+- Phase 5: `internal/reconcile` covers diff (`Create`/`Update`/`Delete`/`Unchanged` plus `Run` for hooks and Jobs), hooks (weight order, `before-hook-creation`/`hook-succeeded`/`hook-failed`; a kept hook Pod without before-hook-creation blocks the next run, as in Helm) and rollouts. RollingUpdate creates maxSurge Pods as probe-only targets, waits for kc-ctrl Ready, shifts endpoints in one generation, waits for kc-ctrl to apply it, waits `DrainDelay` (2s), then sends SIGTERM with terminationGracePeriodSeconds. A Recreate strategy or a bare Pod is recreated in place. StatefulSets update from the highest ordinal down. `progressDeadlineSeconds` bounds each batch, capped by `--timeout`. Revisions store the structured render, so `rollback` and `--atomic` work without the chart. A failed install with `--atomic` is uninstalled.
+- Phase 5: `--ingress-http-port`/`--ingress-https-port` that are not given keep the running kc-ctrl's published ports (`reconcile.IngressPortKeep`). An explicit `0` unpublishes. Without this, an upgrade without the flags replaced kc-ctrl and dropped all Ingress traffic.
+- Phase 5: kube-compose reads kc-ctrl `/status` during waits from one `kc-ctrl -status -watch <interval>` exec per session, a JSON line per interval. The stream exits on stdin EOF, on a broken stdout, or after `-watch-for` (5m). If the stream is silent, kube-compose falls back to one-shot execs (e.g. an older kc-ctrl image). Reason: Podman keeps a conmon process alive for `exit_command_delay` (300s) after every exec. Polling every 250ms piled up about 2,300 conmons and got the rootless Podman service OOM-killed in the 4 GiB VM. The driver also removes finished exec sessions (`POST /exec/{id}/remove`). Otherwise they accumulate on the container until removal.
+- Phase 5: the Podman driver reports a Pod as `Running` when Podman says `Degraded` only because completed initContainers exited 0. This applies to kc-ctrl's `net-setup` and to app initContainers. Before this, such Pods were skipped as endpoint seeds at the start of an upgrade, and `ps` showed no readiness for them.
+- Phase 5: E2E temp dirs must live under `$TMPDIR` on macOS (Podman Machine shares it; `/tmp` is not shared).
+- Phase 5 follow-ups: (1) `down` does not run `pre-delete`/`post-delete` hooks yet; they are still listed as ignored. (2) CronJobs are still skipped with a warning; PLAN.md puts their scheduling in kc-ctrl. (3) Most Phase 5 reconciler code landed in `0f00bfa` ("chore: update autopilot"), from an earlier session that stopped before the gate. The phase commit below adds the gate tests and fixes.

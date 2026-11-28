@@ -76,6 +76,8 @@ func (c *Client) exec(ctx context.Context, id string, cmd []string, opts runtime
 	if err := c.do(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/exec", nil, req, &created); err != nil {
 		return -1, err
 	}
+	running := true
+	defer func() { c.execRemove(ctx, created.ID, running) }()
 	if err := c.execStart(ctx, created.ID, opts); err != nil {
 		return -1, err
 	}
@@ -87,6 +89,7 @@ func (c *Client) exec(ctx context.Context, id string, cmd []string, opts runtime
 			return -1, err
 		}
 		if !ei.Running || time.Now().After(deadline) {
+			running = ei.Running
 			return ei.ExitCode, nil
 		}
 		select {
@@ -95,6 +98,17 @@ func (c *Client) exec(ctx context.Context, id string, cmd []string, opts runtime
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
+}
+
+// execRemove deletes a finished exec session. Podman otherwise keeps
+// API-created sessions for exit_command_delay (5 minutes), and each one
+// holds memory in the service: polling kc-ctrl /status through exec
+// during a long rollout wait got the rootless service OOM-killed. It is
+// best effort: errors (e.g. an engine without the endpoint) are ignored.
+func (c *Client) execRemove(ctx context.Context, execID string, force bool) {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	_ = c.do(rctx, http.MethodPost, "/exec/"+url.PathEscape(execID)+"/remove", nil, map[string]bool{"Force": force}, nil)
 }
 
 // execStart starts an exec session on a dedicated connection that is

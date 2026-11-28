@@ -4,7 +4,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -51,6 +53,8 @@ func run(args []string, stdout, stderr io.Writer) error {
 	showVersion := fset.Bool("version", false, "print version and exit")
 	healthcheck := fset.Bool("healthcheck", false, "probe the local admin /healthz endpoint and exit (for runtime healthchecks)")
 	printStatus := fset.Bool("status", false, "print the local admin /status JSON and exit")
+	watch := fset.Duration("watch", 0, "with -status: print one compact /status JSON line per interval until stdin closes")
+	watchFor := fset.Duration("watch-for", 5*time.Minute, "with -status -watch: exit after this long even if stdin stays open")
 	netSetup := fset.Bool("net-setup", false, "configure Service IPs in this network namespace and exit (needs CAP_NET_ADMIN)")
 	localCIDRs := fset.String("local-cidr", "", "with -net-setup: comma-separated CIDRs routed locally on lo (route mode)")
 	secondaryCIDR := fset.String("secondary-cidr", "", "with -net-setup: CIDR whose addresses are added as /32 secondary IPs")
@@ -60,6 +64,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if *netSetup {
 		return runNetSetup(stdout, *localCIDRs, *secondaryCIDR, *iface)
+	}
+	if *printStatus && *watch > 0 {
+		return watchStatus(opts.AdminAddr, *watch, *watchFor, os.Stdin, stdout)
 	}
 	if *printStatus {
 		return fetchAdmin(opts.AdminAddr, "/status", stdout)
@@ -129,6 +136,43 @@ func fetchAdmin(addr, path string, out io.Writer) error {
 		return fmt.Errorf("%w %d", errHTTPStatus, resp.StatusCode)
 	}
 	return nil
+}
+
+// watchStatus streams /status as one compact JSON document per line
+// every interval. kube-compose keeps a single exec session running it
+// while it waits for rollouts, instead of one exec per poll (each exec
+// keeps a conmon process alive for minutes in Podman). It returns when
+// stdin reaches EOF (the client finished), when stdout breaks, or after
+// max, so a vanished client cannot leave it running. Failed fetches are
+// skipped; the client treats a silent stream as stale.
+func watchStatus(addr string, interval, maxRun time.Duration, stdin io.Reader, stdout io.Writer) error {
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, stdin)
+		close(done)
+	}()
+	deadline := time.NewTimer(maxRun)
+	defer deadline.Stop()
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	var body, line bytes.Buffer
+	for {
+		body.Reset()
+		line.Reset()
+		if err := fetchAdmin(addr, "/status", &body); err == nil && json.Compact(&line, body.Bytes()) == nil {
+			line.WriteByte('\n')
+			if _, err := stdout.Write(line.Bytes()); err != nil {
+				return nil //nolint:nilerr // the client went away
+			}
+		}
+		select {
+		case <-done:
+			return nil
+		case <-deadline.C:
+			return nil
+		case <-tick.C:
+		}
+	}
 }
 
 // runNetSetup applies netsetup.Plan in the current network namespace.

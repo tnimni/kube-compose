@@ -633,7 +633,31 @@ func (d *Driver) podStatus(ctx context.Context, podID string) (runtime.PodStatus
 		}
 		st.Containers = append(st.Containers, cs)
 	}
+	st.State = normalizePodState(st.State, st.Containers)
 	return st, nil
+}
+
+// normalizePodState maps Podman's "Degraded" (some containers not
+// running) to "Running" when only completed initContainers are stopped:
+// that is a healthy running Pod in Kubernetes terms.
+func normalizePodState(state string, cs []runtime.ContainerStatus) string {
+	if !strings.EqualFold(state, "degraded") {
+		return state
+	}
+	mains := 0
+	for _, c := range cs {
+		switch {
+		case c.Init && c.State == "exited" && c.ExitCode == 0:
+		case !c.Init && c.State == "running":
+			mains++
+		default:
+			return state
+		}
+	}
+	if mains == 0 {
+		return state
+	}
+	return "Running"
 }
 
 // ---- One-shot containers ----

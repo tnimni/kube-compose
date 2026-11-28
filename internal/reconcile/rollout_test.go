@@ -3,6 +3,7 @@ package reconcile
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -159,7 +160,7 @@ func TestRollingUpdateZeroDowntime(t *testing.T) {
 			}
 		}
 	}
-	if len(stops) != 2 || !(iNew0 < stops[0] && stops[0] < iNew1 && iNew1 < stops[1]) {
+	if len(stops) != 2 || iNew0 >= stops[0] || stops[0] >= iNew1 || iNew1 >= stops[1] {
 		t.Errorf("want surge create -> old stop -> create -> stop (maxSurge 1, maxUnavailable 0): %v", ev)
 	}
 	if !strings.Contains(ev[stops[0]], "grace=10") {
@@ -276,7 +277,7 @@ func writeChart(t *testing.T, files map[string]string) string {
 	dir := t.TempDir()
 	for name, body := range files {
 		p := filepath.Join(dir, name)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
@@ -490,3 +491,87 @@ func TestDecodeRevisionRoundTrip(t *testing.T) {
 }
 
 func keysOf[V any](m map[string]V) []string { return keys(m) }
+
+// TestIngressPortsKeptAcrossUpgrade: an upgrade that does not repeat the
+// Ingress port flags keeps kc-ctrl (and its published ports) instead of
+// replacing it, while an explicit 0 unpublishes.
+func TestIngressPortsKeptAcrossUpgrade(t *testing.T) {
+	f := newFakeRuntime(t)
+	d, _ := newTestDeployer(t, f)
+	ctx := context.Background()
+	ctrlPod := func() runtime.PodStatus {
+		t.Helper()
+		pods := f.podsWithRole("ip", "ctrl")
+		if len(pods) != 1 {
+			t.Fatalf("want 1 kc-ctrl pod, got %d", len(pods))
+		}
+		return pods[0]
+	}
+	d.opts.IngressHTTPPort, d.opts.IngressHTTPSPort = 18080, IngressPortKeep
+	res, err := d.Up(ctx, input(t, chartDir("ingress-probes"), "ip", false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IngressPorts != [2]int32{18080, 0} {
+		t.Fatalf("install ports %v", res.IngressPorts)
+	}
+	first := ctrlPod()
+	if first.Labels[LabelIngressHTTPPort] != "18080" {
+		t.Fatalf("kc-ctrl labels %v", first.Labels)
+	}
+
+	d.opts.IngressHTTPPort = IngressPortKeep
+	res, err = d.Up(ctx, input(t, chartDir("ingress-probes"), "ip", true, "appVersion=v2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ctrlPod(); got.ID != first.ID || res.IngressPorts != [2]int32{18080, 0} {
+		t.Fatalf("upgrade without port flags replaced kc-ctrl (%s -> %s) or lost ports %v", first.ID, got.ID, res.IngressPorts)
+	}
+
+	d.opts.IngressHTTPPort = 0
+	res, err = d.Up(ctx, input(t, chartDir("ingress-probes"), "ip", true, "appVersion=v3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := ctrlPod(); got.ID == first.ID || got.Labels[LabelIngressHTTPPort] != "" || res.IngressPorts != [2]int32{} {
+		t.Fatalf("explicit 0 must unpublish: pod %s labels %v ports %v", got.ID, got.Labels, res.IngressPorts)
+	}
+}
+
+// TestCtrlStatusIsStreamed: waiting for rollouts reads kc-ctrl /status
+// from one streaming exec per session instead of one exec per poll, and
+// still works through one-shot execs with a kc-ctrl lacking -watch.
+func TestCtrlStatusIsStreamed(t *testing.T) {
+	for _, noWatch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("noWatch=%v", noWatch), func(t *testing.T) {
+			f := newFakeRuntime(t)
+			f.noWatch = noWatch
+			d, _ := newTestDeployer(t, f)
+			ctx := context.Background()
+			in := input(t, chartDir("ingress-probes"), "s", false)
+			in.Wait = true
+			if _, err := d.Up(ctx, in); err != nil {
+				t.Fatal(err)
+			}
+			up := input(t, chartDir("ingress-probes"), "s", true, "appVersion=v2")
+			if _, err := d.Up(ctx, up); err != nil {
+				t.Fatal(err)
+			}
+			assertNoViolations(t, f)
+			f.mu.Lock()
+			execs, watches := f.execs, f.watches
+			f.mu.Unlock()
+			t.Logf("one-shot execs %d, watch streams %d", execs, watches)
+			if watches == 0 {
+				t.Fatal("no status stream was started")
+			}
+			if !noWatch && (execs > 2 || watches > 4) {
+				t.Errorf("status should be streamed: %d one-shot execs, %d streams", execs, watches)
+			}
+			if noWatch && execs == 0 {
+				t.Error("without -watch, one-shot execs must be used")
+			}
+		})
+	}
+}

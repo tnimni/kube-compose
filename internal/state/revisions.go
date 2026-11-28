@@ -47,9 +47,9 @@ type Revision struct {
 	// Rendered is the structured rendered release (manifests and hooks
 	// with their metadata) that rollback decodes again. Its encoding is
 	// owned by the reconciler.
-	Rendered json.RawMessage `json:"rendered,omitempty"`
-	CreatedAt  time.Time       `json:"createdAt"`
-	UpdatedAt  time.Time       `json:"updatedAt"`
+	Rendered  json.RawMessage `json:"rendered,omitempty"`
+	CreatedAt time.Time       `json:"createdAt"`
+	UpdatedAt time.Time       `json:"updatedAt"`
 }
 
 func revKey(n int) []byte {

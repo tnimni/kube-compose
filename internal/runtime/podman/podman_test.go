@@ -556,3 +556,26 @@ func TestDemux(t *testing.T) {
 		t.Errorf("empty: %v", err)
 	}
 }
+
+func TestNormalizePodState(t *testing.T) {
+	initOK := runtime.ContainerStatus{Init: true, State: "exited", ExitCode: 0}
+	initBad := runtime.ContainerStatus{Init: true, State: "exited", ExitCode: 1}
+	run := runtime.ContainerStatus{State: "running"}
+	exited := runtime.ContainerStatus{State: "exited"}
+	for _, tc := range []struct {
+		state string
+		cs    []runtime.ContainerStatus
+		want  string
+	}{
+		{"Degraded", []runtime.ContainerStatus{initOK, run, run}, "Running"},
+		{"Degraded", []runtime.ContainerStatus{initOK, run, exited}, "Degraded"},
+		{"Degraded", []runtime.ContainerStatus{initBad, run}, "Degraded"},
+		{"Degraded", []runtime.ContainerStatus{initOK}, "Degraded"},
+		{"Exited", []runtime.ContainerStatus{initOK, exited}, "Exited"},
+		{"Running", []runtime.ContainerStatus{run}, "Running"},
+	} {
+		if got := normalizePodState(tc.state, tc.cs); got != tc.want {
+			t.Errorf("normalizePodState(%s, %+v) = %s, want %s", tc.state, tc.cs, got, tc.want)
+		}
+	}
+}

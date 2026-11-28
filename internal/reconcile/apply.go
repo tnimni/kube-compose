@@ -58,12 +58,12 @@ type Options struct {
 	SubnetPool     netip.Prefix
 	DevMounts      []DevMount
 	// IngressHTTPPort and IngressHTTPSPort publish kc-ctrl's Ingress
-	// listeners on the host (0 = not published).
+	// listeners on the host. 0 means not published; IngressPortKeep
+	// keeps the running kc-ctrl's port (none on a first install), so an
+	// upgrade or rollback does not replace kc-ctrl just because the
+	// flags were not repeated.
 	IngressHTTPPort  int32
 	IngressHTTPSPort int32
-	// InheritIngressPorts keeps the host ports of the running kc-ctrl
-	// when the fields above are 0 (rollback).
-	InheritIngressPorts bool
 	// Timeout bounds each wait (kc-ctrl ready, Pod readiness). A
 	// Deployment's progressDeadlineSeconds overrides it for its rollout.
 	Timeout time.Duration
@@ -139,9 +139,12 @@ type Input struct {
 type Result struct {
 	Revision int
 	Layout   *Layout
-	Pods     []RunningPod
-	Config   *ctrlv1.Config
-	Diff     *DiffResult
+	// IngressPorts are kc-ctrl's published host ports (http, https; 0 =
+	// not published).
+	IngressPorts [2]int32
+	Pods         []RunningPod
+	Config       *ctrlv1.Config
+	Diff         *DiffResult
 }
 
 // ErrRolledBack is wrapped by Up when --atomic rolled a failed release back.
@@ -164,6 +167,11 @@ type session struct {
 	// current or a recent revision, so running Pods of older revisions
 	// keep serving until they are replaced.
 	known map[string]*PodInstance
+
+	// ctx is the context of the whole Up call; watch streams kc-ctrl
+	// /status within it.
+	ctx   context.Context
+	watch *ctrlWatch
 
 	mu      sync.Mutex
 	pods    map[string]RunningPod // runtime pod name -> pod
@@ -287,8 +295,9 @@ func (d *Deployer) up(ctx context.Context, in *Input) (*Result, error) {
 	}
 	s := &session{
 		d: d, in: in, caps: caps, pods: map[string]RunningPod{}, desired: map[string]bool{},
-		removed: map[string]bool{}, known: map[string]*PodInstance{},
+		removed: map[string]bool{}, known: map[string]*PodInstance{}, ctx: ctx,
 	}
+	defer s.stopWatch()
 	existing, err := rt.ListPods(ctx, rel.Name)
 	if err != nil {
 		return nil, err
@@ -350,7 +359,7 @@ func (d *Deployer) up(ctx context.Context, in *Input) (*Result, error) {
 	if _, err := d.opts.Store.PruneVIPs(rel.Name, keys(s.vips)); err != nil {
 		return nil, err
 	}
-	res := &Result{Layout: s.layout, Config: s.cfg, Diff: diff}
+	res := &Result{Layout: s.layout, IngressPorts: s.ingress, Config: s.cfg, Diff: diff}
 	for _, p := range s.pods {
 		res.Pods = append(res.Pods, p)
 	}
@@ -443,6 +452,10 @@ const (
 	LabelIngressHTTPSPort = "io.kube-compose.ingress-https-port"
 )
 
+// IngressPortKeep in Options.IngressHTTPPort/IngressHTTPSPort keeps the
+// running kc-ctrl's published host port.
+const IngressPortKeep int32 = -1
+
 // kc-ctrl's Ingress listeners inside its Pod (kc-ctrl defaults).
 const (
 	ctrlIngressHTTPPort  = 8080
@@ -454,18 +467,19 @@ const (
 func (s *session) resolveIngressPorts(existing []runtime.PodStatus) error {
 	o := s.d.opts
 	s.ingress = [2]int32{o.IngressHTTPPort, o.IngressHTTPSPort}
-	if o.InheritIngressPorts {
-		for _, p := range existing {
-			if p.Labels[runtime.LabelRole] != "ctrl" {
-				continue
-			}
-			for i, l := range []string{LabelIngressHTTPPort, LabelIngressHTTPSPort} {
-				if s.ingress[i] == 0 {
-					if n, err := strconv.ParseInt(p.Labels[l], 10, 32); err == nil {
-						s.ingress[i] = int32(n)
-					}
-				}
-			}
+	var ctrl map[string]string
+	for _, p := range existing {
+		if p.Labels[runtime.LabelRole] == "ctrl" {
+			ctrl = p.Labels
+		}
+	}
+	for i, l := range []string{LabelIngressHTTPPort, LabelIngressHTTPSPort} {
+		if s.ingress[i] != IngressPortKeep {
+			continue
+		}
+		s.ingress[i] = 0
+		if n, err := strconv.ParseInt(ctrl[l], 10, 32); err == nil {
+			s.ingress[i] = int32(n)
 		}
 	}
 	return CheckHostPorts(s.caps, s.ingress[0], s.ingress[1])
@@ -592,6 +606,27 @@ func CtrlStatus(ctx context.Context, rt runtime.Driver, ctrlPodID string) (*stat
 	return &r, nil
 }
 
+// ctrlReport returns a current kc-ctrl /status report: the latest one
+// streamed by the session's watch (restarted when kc-ctrl was replaced),
+// or a one-shot exec when the stream is silent.
+func (s *session) ctrlReport(ctx context.Context) (*status.Report, error) {
+	if s.watch == nil || s.watch.podID != s.ctrlPod {
+		s.stopWatch()
+		s.watch = startCtrlWatch(s.ctx, s.d.opts.Runtime, s.ctrlPod, s.d.opts.PollInterval, s.d.log)
+	}
+	if r, ok := s.watch.latest(ctx); ok {
+		return r, nil
+	}
+	return CtrlStatus(ctx, s.d.opts.Runtime, s.ctrlPod)
+}
+
+func (s *session) stopWatch() {
+	if s.watch != nil {
+		s.watch.stop()
+		s.watch = nil
+	}
+}
+
 // pollCtrl polls kc-ctrl /status until done reports true or timeout.
 func (s *session) pollCtrl(ctx context.Context, timeout time.Duration, what string, done func(*status.Report) bool) error {
 	if timeout <= 0 {
@@ -601,7 +636,7 @@ func (s *session) pollCtrl(ctx context.Context, timeout time.Duration, what stri
 	defer cancel()
 	var last error
 	for {
-		r, err := CtrlStatus(ctx, s.d.opts.Runtime, s.ctrlPod)
+		r, err := s.ctrlReport(ctx)
 		if err == nil && done(r) {
 			return nil
 		}

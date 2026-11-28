@@ -160,7 +160,7 @@ func (s *session) runJob(ctx context.Context, o *k8s.Object) error {
 		return err
 	}
 	if runErr != nil {
-		return fmt.Errorf("Job %s failed: %w", o.Name, runErr)
+		return fmt.Errorf("job %s failed: %w", o.Name, runErr)
 	}
 	s.d.progress("job %s completed", o.Name)
 	return nil
