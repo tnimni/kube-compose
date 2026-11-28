@@ -603,6 +603,35 @@ metadata: {name: lb}
 spec:
   type: LoadBalancer
   ports: [{port: 80}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: np}
+spec:
+  type: NodePort
+  ports: [{port: 80}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ext}
+spec: {type: ExternalName, externalName: example.com}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: tick}
+spec:
+  schedule: "* * * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec: {restartPolicy: Never, containers: [{name: c, image: busybox}]}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: tls}
+spec:
+  tls: [{secretName: cert}]
+  defaultBackend: {service: {name: np, port: {number: 80}}}
 `), "default")
 	if err != nil {
 		t.Fatal(err)
@@ -624,7 +653,11 @@ spec:
 		`Degraded: volume "host": hostPath`,
 		`Unsupported: volume "share": volume type is not supported`,
 		"Unsupported: ignored: RBAC is not enforced",
-		"Degraded: type LoadBalancer",
+		"Unsupported: type LoadBalancer: node ports are not published",
+		"Unsupported: type NodePort: node ports are not published",
+		"Unsupported: type ExternalName is not resolved",
+		"Unsupported: ignored: CronJobs are not scheduled",
+		"Degraded: tls.secretName is ignored",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing diagnostic %q in:\n%s", want, joined)

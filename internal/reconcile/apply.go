@@ -39,8 +39,9 @@ type Runtime interface {
 // CtrlPodName is the Kubernetes-style name of the kc-ctrl Pod.
 const CtrlPodName = "kc-ctrl"
 
-// CtrlAdminAddr is kc-ctrl's admin listener.
-const CtrlAdminAddr = ":19090"
+// CtrlAdminAddr is kc-ctrl's admin listener. It is on loopback, where the
+// runtime's exec API and healthcheck reach it.
+const CtrlAdminAddr = "127.0.0.1:19090"
 
 // Options configure a Deployer.
 type Options struct {
@@ -601,8 +602,9 @@ const (
 // running kc-ctrl's published host port.
 const IngressPortKeep int32 = -1
 
-// kc-ctrl's Ingress listeners inside its Pod (kc-ctrl defaults).
+// kc-ctrl's DNS and Ingress ports inside its Pod (kc-ctrl defaults).
 const (
+	ctrlDNSPort          = 53
 	ctrlIngressHTTPPort  = 8080
 	ctrlIngressHTTPSPort = 8443
 )
@@ -678,7 +680,15 @@ type CtrlPodInput struct {
 // restarts it.
 func CtrlPodSpec(in CtrlPodInput) runtime.PodSpec {
 	l := in.Layout
-	hash := k8s.ShortHash(hashJSON([]any{in.Image, l, in.ConfigDir, in.Ingress}))
+	// DNS and the Ingress listen on kc-ctrl's own address only. A wildcard
+	// listener would also take that port on every Service IP, which then
+	// reaches kc-ctrl instead of the Service's Pods.
+	listen := func(port uint16) string { return netip.AddrPortFrom(l.CtrlIP, port).String() }
+	args := []string{
+		"-admin-addr", CtrlAdminAddr, "-dns-addr", listen(ctrlDNSPort),
+		"-http-addr", listen(ctrlIngressHTTPPort), "-https-addr", listen(ctrlIngressHTTPSPort),
+	}
+	hash := k8s.ShortHash(hashJSON([]any{in.Image, l, in.ConfigDir, in.Ingress, args}))
 	labels := runtime.MergeLabels(
 		runtime.OwnerLabels(in.Release, in.Namespace, "ctrl/"+CtrlPodName, hash),
 		map[string]string{runtime.LabelRole: "ctrl", runtime.LabelPod: CtrlPodName},
@@ -718,7 +728,7 @@ func CtrlPodSpec(in CtrlPodInput) runtime.PodSpec {
 		}},
 		Containers: []runtime.ContainerSpec{{
 			Name: CtrlPodName, Image: img, Command: []string{"/kc-ctrl"},
-			Args:       []string{"-admin-addr", CtrlAdminAddr},
+			Args:       args,
 			PullPolicy: "IfNotPresent",
 			Mounts: []runtime.Mount{{
 				Type: runtime.MountBind, Source: in.ConfigDir, Destination: ctrlv1.ConfigDir, ReadOnly: true,
@@ -894,11 +904,40 @@ func (s *session) waitAllReady(ctx context.Context) error {
 		ids = append(ids, p.ID)
 	}
 	s.mu.Unlock()
-	if len(ids) == 0 {
-		return nil
+	if len(ids) > 0 {
+		sort.Strings(ids)
+		if err := s.waitReady(ctx, 0, "all Pods to become Ready", ids); err != nil {
+			return err
+		}
 	}
-	sort.Strings(ids)
-	return s.waitReady(ctx, 0, "all Pods to become Ready", ids)
+	return s.checkCtrlApplied(ctx)
+}
+
+// checkCtrlApplied fails if kc-ctrl could not apply all of the current
+// configuration, e.g. a Service or Ingress listener it could not open.
+// Ready Pods behind a missing listener would otherwise look healthy.
+func (s *session) checkCtrlApplied(ctx context.Context) error {
+	s.mu.Lock()
+	want := s.gen
+	s.mu.Unlock()
+	var problem string
+	err := s.pollCtrl(ctx, 0, fmt.Sprintf("kc-ctrl to apply config generation %d", want), func(r *status.Report) bool {
+		if r.Generation < want {
+			return false
+		}
+		problem = r.Config.ApplyWarning
+		if problem == "" {
+			problem = r.Ingress.Error
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if problem != "" {
+		return fmt.Errorf("kc-ctrl could not apply the configuration: %s", problem)
+	}
+	return nil
 }
 
 // ---- config ----

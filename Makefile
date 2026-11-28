@@ -10,7 +10,7 @@ COMMIT      ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
 PKG         := github.com/kube-compose/kube-compose
 # The published kc-ctrl image that kube-compose pulls by default. Keep
 # CTRL_VERSION and CTRL_REPOSITORY in step with internal/version.
-CTRL_VERSION       ?= 0.0.1-beta
+CTRL_VERSION       ?= 0.0.2-beta
 CTRL_REPOSITORY    ?= docker.io/tnimni/kc-ctrl
 CTRL_RELEASE_IMAGE  = $(CTRL_REPOSITORY):$(CTRL_VERSION)
 CTRL_PLATFORMS     ?= linux/amd64,linux/arm64

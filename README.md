@@ -3,7 +3,7 @@
 Run Helm charts on one machine with Podman or Docker, using Helm's commands and
 no Kubernetes cluster.
 
-> **Status: beta (`0.0.1-beta`).** Good for trying charts locally. Read
+> **Status: beta (`0.0.2-beta`).** Good for trying charts locally. Read
 > [Gaps](#gaps) before relying on it.
 
 ## Introduction
@@ -56,7 +56,7 @@ from the [releases page](https://github.com/tnimni/kube-compose/releases), or
 with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-V=v0.0.1-beta
+V=v0.0.2-beta
 P=darwin_arm64        # or darwin_amd64, linux_amd64, linux_arm64
 gh release download $V -R tnimni/kube-compose -p "kube-compose_${V}_${P}.tar.gz" -p checksums.txt
 shasum -a 256 --ignore-missing -c checksums.txt     # Linux: sha256sum
@@ -76,7 +76,7 @@ Needs Go and `make`:
 make build            # bin/kube-compose
 ```
 
-The first install pulls `docker.io/tnimni/kc-ctrl:0.0.1-beta` from Docker Hub.
+The first install pulls `docker.io/tnimni/kc-ctrl:0.0.2-beta` from Docker Hub.
 To use your own build, run `make build-ctrl-image` and pass `--ctrl-image`.
 
 ## Usage
@@ -121,22 +121,15 @@ The full guide is [USAGE.md](USAGE.md).
 
 ## Gaps
 
-### Bugs
-
-| Problem | Workaround |
-| :--- | :--- |
-| A Service with `port` 8080 gets no listener, and its traffic reaches the Ingress instead, while the install reports success. Ports 8443 and 19090 are likely affected too (not tested). | Use another Service port; container ports can be anything. |
-| `lint` reports CronJobs as supported, but they never run. | None. |
-| `lint` says `ExternalName` Services resolve as a CNAME; no code does that. | None. |
-
 ### Not implemented
 
 | Feature | Behaviour |
 | :--- | :--- |
 | `NodePort`, `LoadBalancer` | not published on the host; use an Ingress or `hostPort` |
+| `ExternalName` | not resolved |
 | Ingress `tls.secretName`, ACME | HTTPS always serves a self-signed certificate |
 | `HTTPRoute` (Gateway API) | ignored |
-| CronJob scheduling | skipped with a warning |
+| CronJob scheduling | skipped with a warning; `lint` reports it as unsupported |
 | `pre-delete`, `post-delete` and test hooks | not run |
 | Hooks and Jobs with `deploy --target systemd` | not compiled into units |
 | Helm `repo`, `search`, `pull`, `push`, `package`, `registry`, `dependency`, `plugin`, `create`, `verify` | use `helm` |
@@ -156,16 +149,14 @@ The full guide is [USAGE.md](USAGE.md).
   addresses are lost and per-address rate limits are shared.
 - **After a VM restart** (Podman Machine), releases stay stopped; run `upgrade`
   again.
-- **Docker:** at most 64 Pods per release; `kc-ctrl` does not resolve external
-  names; a container restarted outside `kube-compose` may get a new address
-  until the next upgrade.
+- **Docker:** at most 64 Pods per release; a container restarted outside
+  `kube-compose` may get a new address until the next upgrade.
 
 ### Testing
 
-- End-to-end tests run on macOS with rootless Podman Machine and Docker Desktop.
-  They have not run on a native Linux host.
-- The Docker end-to-end suite has not been rerun since the commands changed to
-  Helm's.
+- GitHub Actions runs the end-to-end suite on Docker on Linux. The Podman suite
+  is run by hand on macOS with a rootless Podman Machine, not on a native Linux
+  host.
 - Not tested end to end: `oci://` charts, ACME, and removing a systemd release
   on a real systemd host.
 
@@ -190,7 +181,7 @@ The release also publishes `kc-ctrl` to Docker Hub when the version in the
 `Makefile` is not there yet. If `kc-ctrl` changed, raise `CTRL_VERSION` in the
 `Makefile` and `CtrlImage` in `internal/version` before tagging; otherwise the
 published image is kept. This needs the repository secrets `DOCKERHUB_USERNAME`
-and `DOCKERHUB_TOKEN`. End-to-end tests do not run in GitHub Actions.
+and `DOCKERHUB_TOKEN`. GitHub Actions runs the end-to-end suite on Docker only.
 
 ### Documents
 

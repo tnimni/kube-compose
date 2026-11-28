@@ -9,13 +9,13 @@ Pod=demo-kc-ctrl.pod
 Image=localhost/kube-compose/kc-ctrl:v0.6.0
 Pull=missing
 Entrypoint=/kc-ctrl
-Exec=-admin-addr :19090
+Exec=-admin-addr 127.0.0.1:19090 -dns-addr 10.90.7.2:53 -http-addr 10.90.7.2:8080 -https-addr 10.90.7.2:8443
 Volume=/home/app/.local/share/kube-compose/systemd/demo/ctrl:/etc/kc-ctrl/config:ro
 User=65532:65532
 ReadOnly=true
 DropCapability=ALL
 NoNewPrivileges=true
-HealthCmd=["CMD","/kc-ctrl","-healthcheck","-admin-addr",":19090"]
+HealthCmd=["CMD","/kc-ctrl","-healthcheck","-admin-addr","127.0.0.1:19090"]
 HealthInterval=10s
 HealthTimeout=3s
 HealthStartPeriod=5s
@@ -30,7 +30,7 @@ Label=io.kube-compose.namespace=default
 Label=io.kube-compose.pod=kc-ctrl
 Label=io.kube-compose.release=demo
 Label=io.kube-compose.role=ctrl
-Label=io.kube-compose.spec-hash=580ca1eadc5fd7cf
+Label=io.kube-compose.spec-hash=a8a79ce1944ec85d
 Label=io.kube-compose.target=systemd
 Label=io.kube-compose.workload=ctrl/kc-ctrl
 

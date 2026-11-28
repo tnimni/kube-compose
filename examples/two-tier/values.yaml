@@ -10,8 +10,7 @@ frontend:
 backend:
   replicas: 2
   message: "hello from the backend"
-  # Service port. Do not use 8080, 8443 or 19090: kc-ctrl listens on those on
-  # every address, so a Service on one of them gets no listener of its own.
+  # Service port.
   servicePort: 9000
 
 ingress:

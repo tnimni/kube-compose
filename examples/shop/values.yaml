@@ -16,7 +16,7 @@ backend:
     repository: localhost/kube-compose-examples/shop-backend
     tag: "0.1.0"
   replicas: 2
-  # Service port. Avoid 8080, 8443 and 19090 (used by kc-ctrl).
+  # Service port.
   servicePort: 9000
   resources:
     limits:

@@ -27,7 +27,9 @@ import (
 // is never stopped while the newest config kc-ctrl has applied still
 // routes to it.
 type fakeRuntime struct {
-	t *testing.T
+	// applyWarning is what the fake kc-ctrl reports for every config.
+	applyWarning string
+	t            *testing.T
 
 	mu       sync.Mutex
 	nextID   int
@@ -350,6 +352,7 @@ func (f *fakeRuntime) statusLocked(id string, cmd []string, stdout io.Writer) (i
 	}
 	rep := status.Report{Generation: cfg.Generation, Release: cfg.Release}
 	rep.Config.Loaded = true
+	rep.Config.ApplyWarning = f.applyWarning
 	readyByID := map[string]bool{}
 	for _, t := range cfg.Probes {
 		fp := f.pods[t.PodID]

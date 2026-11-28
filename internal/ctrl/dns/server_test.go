@@ -211,8 +211,8 @@ func TestForwardingAndLoopStripping(t *testing.T) {
 func TestFilterUpstreams(t *testing.T) {
 	self := []netip.Addr{netip.MustParseAddr("10.89.0.2")}
 	in := []string{"127.0.0.1", "127.0.0.53:53", "::1", "[::1]:53", "0.0.0.0", "10.89.0.2", "10.89.0.1",
-		"10.89.0.1:53", "1.1.1.1:5353", "[2606:4700::1111]:53", "fe80::1%eth0", "bogus", "8.8.8.8:99999"}
-	want := []string{"10.89.0.1:53", "1.1.1.1:5353", "[2606:4700::1111]:53", "[fe80::1%eth0]:53"}
+		"10.89.0.1:53", "1.1.1.1:5353", "[2606:4700::1111]:53", "fe80::1%eth0", "bogus", "8.8.8.8:99999", "127.0.0.11"}
+	want := []string{"10.89.0.1:53", "1.1.1.1:5353", "[2606:4700::1111]:53", "[fe80::1%eth0]:53", "127.0.0.11:53"}
 	if got := FilterUpstreams(in, self); !reflect.DeepEqual(got, want) {
 		t.Fatalf("FilterUpstreams = %v, want %v", got, want)
 	}
@@ -221,14 +221,14 @@ func TestFilterUpstreams(t *testing.T) {
 func TestResolvConfDiscoveryStripsSelf(t *testing.T) {
 	dir := t.TempDir()
 	rc := filepath.Join(dir, "resolv.conf")
-	if err := os.WriteFile(rc, []byte("nameserver 127.0.0.11\nnameserver 10.89.0.2\nnameserver 10.89.0.1\nsearch default.svc.cluster.local\n"), 0o600); err != nil {
+	if err := os.WriteFile(rc, []byte("nameserver 127.0.0.53\nnameserver 127.0.0.11\nnameserver 10.89.0.2\nnameserver 10.89.0.1\nsearch default.svc.cluster.local\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	s := NewServer(Options{ResolvConf: rc, SelfAddrs: func() []netip.Addr { return []netip.Addr{netip.MustParseAddr("10.89.0.2")} }})
 	cfg := testConfig("")
 	cfg.UpstreamDNS = nil
 	s.Update(cfg)
-	if got := s.Upstreams(); !reflect.DeepEqual(got, []string{"10.89.0.1:53"}) {
+	if got := s.Upstreams(); !reflect.DeepEqual(got, []string{"127.0.0.11:53", "10.89.0.1:53"}) {
 		t.Fatalf("discovered upstreams = %v", got)
 	}
 }

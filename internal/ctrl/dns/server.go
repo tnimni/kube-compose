@@ -424,8 +424,14 @@ func (s *Server) reply(r *mdns.Msg, rcode int, ans, extra []mdns.RR) *mdns.Msg {
 	return m
 }
 
+// dockerResolver is Docker's embedded DNS. Though a loopback address, the
+// Docker daemon serves it inside kc-ctrl's network namespace and forwards
+// to the host's resolvers, so queries cannot loop back to kc-ctrl.
+var dockerResolver = netip.MustParseAddr("127.0.0.11")
+
 // FilterUpstreams normalizes resolver addresses to host:port (default port
-// 53) and drops loopback, unspecified, link-local-unparseable and self
+// 53) and drops loopback (except Docker's resolver), unspecified,
+// unparseable and self
 // addresses, so kc-ctrl never forwards to itself. Order is preserved and
 // duplicates removed.
 func FilterUpstreams(servers []string, self []netip.Addr) []string {
@@ -453,7 +459,7 @@ func FilterUpstreams(servers []string, self []netip.Addr) []string {
 		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 			continue
 		}
-		if ip.IsLoopback() || ip.IsUnspecified() {
+		if ip.IsUnspecified() || (ip.IsLoopback() && ip != dockerResolver) {
 			continue
 		}
 		if _, isSelf := selfSet[ip]; isSelf {

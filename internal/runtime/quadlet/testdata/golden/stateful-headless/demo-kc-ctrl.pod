@@ -14,13 +14,13 @@ Label=io.kube-compose.namespace=default
 Label=io.kube-compose.pod=kc-ctrl
 Label=io.kube-compose.release=demo
 Label=io.kube-compose.role=ctrl
-Label=io.kube-compose.spec-hash=adc10f4e8ce88065
+Label=io.kube-compose.spec-hash=997280c6afdf2406
 Label=io.kube-compose.target=systemd
 Label=io.kube-compose.workload=ctrl/kc-ctrl
 PodmanArgs=--sysctl=net.ipv4.ip_unprivileged_port_start=0
 
 [Service]
-ExecStartPost=/usr/bin/podman run --rm --replace --name demo_default_kc-ctrl_net-setup --pod demo_default_kc-ctrl --pull missing --label io.kube-compose.container=net-setup --label io.kube-compose.init=0 --label io.kube-compose.managed=true --label io.kube-compose.namespace=default --label io.kube-compose.pod=kc-ctrl --label io.kube-compose.release=demo --label io.kube-compose.role=ctrl --label io.kube-compose.spec-hash=adc10f4e8ce88065 --label io.kube-compose.target=systemd --label io.kube-compose.workload=ctrl/kc-ctrl --user 0:0 --read-only --cap-drop ALL --cap-add CAP_NET_ADMIN --security-opt no-new-privileges --entrypoint /kc-ctrl localhost/kube-compose/kc-ctrl:v0.6.0 -net-setup -local-cidr 10.96.0.0/16
+ExecStartPost=/usr/bin/podman run --rm --replace --name demo_default_kc-ctrl_net-setup --pod demo_default_kc-ctrl --pull missing --label io.kube-compose.container=net-setup --label io.kube-compose.init=0 --label io.kube-compose.managed=true --label io.kube-compose.namespace=default --label io.kube-compose.pod=kc-ctrl --label io.kube-compose.release=demo --label io.kube-compose.role=ctrl --label io.kube-compose.spec-hash=997280c6afdf2406 --label io.kube-compose.target=systemd --label io.kube-compose.workload=ctrl/kc-ctrl --user 0:0 --read-only --cap-drop ALL --cap-add CAP_NET_ADMIN --security-opt no-new-privileges --entrypoint /kc-ctrl localhost/kube-compose/kc-ctrl:v0.6.0 -net-setup -local-cidr 10.96.0.0/16
 TimeoutStartSec=900
 RestartSec=5
 

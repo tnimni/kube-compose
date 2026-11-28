@@ -24,7 +24,7 @@ kube-compose doctor              # or: doctor --runtime docker
 
 ## The kc-ctrl image
 
-The first install pulls `docker.io/tnimni/kc-ctrl:0.0.1-beta` from Docker Hub
+The first install pulls `docker.io/tnimni/kc-ctrl:0.0.2-beta` from Docker Hub
 (`linux/amd64` and `linux/arm64`). No login is needed.
 
 To run your own build instead, for example offline or after changing
@@ -101,9 +101,6 @@ command.
 
 Pods reach Services by `name`, `name.namespace` or
 `name.namespace.svc.cluster.local`, on the Service `port`.
-
-Do not use `8080`, `8443` or `19090` as a Service `port` (a bug: `kc-ctrl`
-already listens on them). Container ports can be anything.
 
 ## Charts and values
 
@@ -221,7 +218,7 @@ or `deploy`, not both.
 | `localhost` refuses the connection | pass `--ingress-http-port`; check `status` |
 | `cannot re-use a name that is still in use` | use `upgrade`, or `uninstall` first |
 | `has no deployed releases` | use `install`, or `upgrade --install` |
-| `502` or wrong response from a Service | check `logs kc-ctrl`; avoid ports 8080, 8443, 19090 |
+| `502` or no response from a Service | check `status` and `logs kc-ctrl` |
 | release lock held by another command | wait, or pass `--lock-timeout 2m` |
 
 ## Not supported
@@ -306,18 +303,6 @@ make demo-test                                          # old version still serv
 ./bin/kube-compose history two-tier
 ./bin/kube-compose rollback two-tier <revision>
 ```
-
-#### 6. Known bug: Service port 8080
-
-```bash
-make demo-install DEMO_ARGS='--set backend.servicePort=8080'   # reports success
-curl -i http://localhost:18080/                           # 502, backend unreachable
-./bin/kube-compose logs kc-ctrl --release two-tier --tail 20   # "address already in use"
-make demo-install DEMO_ARGS=--reset-values                # restore port 9000
-```
-
-kc-ctrl's Ingress listens on `:8080` on every address, so `backend:8080` is
-answered by the Ingress, which routes the request to the frontend.
 
 ### Docker
 

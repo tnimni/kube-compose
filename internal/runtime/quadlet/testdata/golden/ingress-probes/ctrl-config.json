@@ -3,7 +3,7 @@
   "release": "demo",
   "namespace": "default",
   "upstreamDNS": null,
-  "adminAddr": ":19090",
+  "adminAddr": "127.0.0.1:19090",
   "services": [
     {
       "name": "api",

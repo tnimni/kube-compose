@@ -216,7 +216,7 @@ func TestConcurrentReadersNeverENOENT(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var (
 		wg       sync.WaitGroup
@@ -225,6 +225,17 @@ func TestConcurrentReadersNeverENOENT(t *testing.T) {
 		failMu   sync.Mutex
 		failures []string
 	)
+	// Run for at least 1.5s and until readers and the writer have contended
+	// enough, which takes longer on a slow machine.
+	enough := func() bool { return reads.Load() >= 1000 && writes.Load() >= 50 }
+	go func() {
+		defer cancel()
+		for start := time.Now(); time.Since(start) < 30*time.Second; time.Sleep(20 * time.Millisecond) {
+			if time.Since(start) >= 1500*time.Millisecond && enough() {
+				return
+			}
+		}
+	}()
 	fail := func(format string, args ...any) {
 		failMu.Lock()
 		defer failMu.Unlock()
@@ -272,7 +283,7 @@ func TestConcurrentReadersNeverENOENT(t *testing.T) {
 	for _, f := range failures {
 		t.Error(f)
 	}
-	if reads.Load() < 1000 || writes.Load() < 50 {
+	if !enough() {
 		t.Fatalf("insufficient contention: %d reads, %d writes", reads.Load(), writes.Load())
 	}
 	// Garbage collection ran during the test: far fewer generations remain

@@ -302,7 +302,7 @@ Execute phases strictly in order. **Do not begin Phase $N+1$ until every check i
 
 ### Phase 3: `kc-ctrl` Management Pod
 * **Scope:**
-  * `internal/ctrl/dns/`: `miekg/dns` UDP+TCP server resolving `<svc>`, `<svc>.<ns>`, `<svc>.<ns>.svc.cluster.local` (`A`/`AAAA`/`SRV`). Headless Services return only currently **ready** Pod IPs. Strips loopback and self IPs from upstream forwarders to prevent DNS loops.
+  * `internal/ctrl/dns/`: `miekg/dns` UDP+TCP server resolving `<svc>`, `<svc>.<ns>`, `<svc>.<ns>.svc.cluster.local` (`A`/`AAAA`/`SRV`). Headless Services return only currently **ready** Pod IPs. Strips loopback and self IPs from upstream forwarders to prevent DNS loops (except Docker's resolver `127.0.0.11`, served inside kc-ctrl's own namespace).
   * `internal/ctrl/probe/`: Concurrent prober for `httpGet`, `tcpSocket`, and `grpc`. `startupProbe` gates `readinessProbe`. Exposes `/status` JSON endpoint on `AdminAddr` reporting per-pod readiness and active config generation.
   * `internal/ctrl/proxy/`:
     * L4 TCP/UDP listeners bound per Service Virtual IP (`<ClusterIP>:<port>`) forwarding to ready Pod `targetPort`s with round-robin balancing and graceful connection draining.

@@ -354,7 +354,7 @@ func TestCtrlAndWorkloadUnits(t *testing.T) {
 	ctrlPod := unit(t, res, "demo-kc-ctrl.pod")
 	ctrl := unit(t, res, "demo-kc-ctrl.container")
 	for _, want := range []string{"ReadOnly=true", "DropCapability=ALL", "User=65532:65532", "NoNewPrivileges=true",
-		"Restart=always", "HealthOnFailure=restart", `HealthCmd=["CMD","/kc-ctrl","-healthcheck","-admin-addr",":19090"]`,
+		"Restart=always", "HealthOnFailure=restart", `HealthCmd=["CMD","/kc-ctrl","-healthcheck","-admin-addr","127.0.0.1:19090"]`,
 		"Volume=/home/app/.local/share/kube-compose/systemd/demo/ctrl:/etc/kc-ctrl/config:ro"} {
 		if !strings.Contains(ctrl, want+"\n") {
 			t.Errorf("kc-ctrl container lacks %q:\n%s", want, ctrl)

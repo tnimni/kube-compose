@@ -9,6 +9,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 
 	"github.com/kube-compose/kube-compose/internal/helm"
 )
@@ -136,6 +137,7 @@ var unsupportedKinds = map[string]string{
 	"NetworkPolicy":           "network policies are not enforced",
 	"ResourceQuota":           "quotas are not enforced",
 	"LimitRange":              "limit ranges are not enforced",
+	"CronJob":                 "CronJobs are not scheduled",
 }
 
 // Lint checks rel for kube-compose compatibility. Every object gets one
@@ -195,10 +197,20 @@ func lintObject(o *Object) []Diagnostic {
 	}
 	if svc, ok := o.Obj.(*corev1.Service); ok {
 		switch svc.Spec.Type {
-		case corev1.ServiceTypeLoadBalancer:
-			out = append(out, diag(Degraded, SeverityWarn, "type LoadBalancer is served like NodePort on the host"))
+		case corev1.ServiceTypeNodePort, corev1.ServiceTypeLoadBalancer:
+			out = append(out, diag(Unsupported, SeverityWarn, fmt.Sprintf(
+				"type %s: node ports are not published on the host; the Service works inside the release", svc.Spec.Type)))
 		case corev1.ServiceTypeExternalName:
-			out = append(out, diag(Degraded, SeverityWarn, "type ExternalName resolves as a DNS CNAME only"))
+			out = append(out, diag(Unsupported, SeverityWarn, "type ExternalName is not resolved"))
+		}
+	}
+	if ing, ok := o.Obj.(*networkingv1.Ingress); ok {
+		for _, t := range ing.Spec.TLS {
+			if t.SecretName != "" {
+				out = append(out, diag(Degraded, SeverityWarn,
+					"tls.secretName is ignored: HTTPS serves a self-signed certificate"))
+				break
+			}
 		}
 	}
 	if ss, ok := o.Obj.(*appsv1.StatefulSet); ok && ss.Spec.PodManagementPolicy == appsv1.ParallelPodManagement {

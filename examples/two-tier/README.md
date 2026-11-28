@@ -84,18 +84,6 @@ make demo-test                                          # old version still serv
 ./bin/kube-compose rollback two-tier <revision>
 ```
 
-### 6. Known bug: Service port 8080
-
-```bash
-make demo-install DEMO_ARGS='--set backend.servicePort=8080'   # reports success
-curl -i http://localhost:18080/                           # 502, backend unreachable
-./bin/kube-compose logs kc-ctrl --release two-tier --tail 20   # "address already in use"
-make demo-install DEMO_ARGS=--reset-values                # restore port 9000
-```
-
-kc-ctrl's Ingress listens on `:8080` on every address, so `backend:8080` is
-answered by the Ingress, which routes the request to the frontend.
-
 ## Docker
 
 State is shared between runtimes, so use another release name and port:
