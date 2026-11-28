@@ -1,0 +1,6 @@
+apiVersion: v2
+name: two-tier
+description: Two services that call each other by Service DNS; only the frontend is exposed through an Ingress.
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

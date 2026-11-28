@@ -1,0 +1,212 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-nginx
+data:
+  default.conf: |
+    server {
+      listen 80;
+      root /usr/share/nginx/html;
+
+      location = /healthz {
+        default_type text/plain;
+        return 200 "ok\n";
+      }
+
+      # The browser only talks to the frontend; nginx calls the backend.
+      location /api/ {
+        proxy_pass http://backend:{{ .Values.backend.servicePort }};
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 10s;
+        add_header X-Frontend-Pod $hostname always;
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-html
+data:
+  index.html: |
+    <!doctype html>
+    <html lang="en">
+    <head>
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>{{ .Values.frontend.title | html }}</title>
+      <style>
+        body { font-family: system-ui, sans-serif; max-width: 44rem; margin: 2rem auto; padding: 0 1rem; }
+        table { border-collapse: collapse; width: 100%; margin: 1rem 0; }
+        th, td { border-bottom: 1px solid #ccc; padding: .45rem; text-align: left; }
+        td.num, th.num { text-align: right; }
+        #status { padding: .8rem; border: 2px solid #999; border-radius: .4rem; white-space: pre-line; }
+        #status.ok { border-color: #1a7f37; }
+        #status.bad { border-color: #cf222e; }
+        input, button { padding: .4rem; margin-right: .4rem; }
+      </style>
+    </head>
+    <body>
+      <h1>{{ .Values.frontend.title | html }}</h1>
+      <div id="status">Checking the chain...</div>
+      <table>
+        <thead><tr><th>ID</th><th>Product</th><th class="num">Price</th><th></th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <form id="add">
+        <input id="name" placeholder="Product name" maxlength="100" required>
+        <input id="price" type="number" min="0" max="1000000" step="0.01" placeholder="Price" required>
+        <button>Add to database</button>
+        <button type="button" id="refresh">Refresh</button>
+      </form>
+      <script>
+        const $ = (id) => document.getElementById(id);
+
+        async function api(path, options) {
+          const res = await fetch(path, options);
+          const body = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(body.error || "HTTP " + res.status);
+          return { body, frontend: res.headers.get("X-Frontend-Pod") };
+        }
+
+        function cell(row, text, className) {
+          const td = row.insertCell();
+          td.textContent = text;
+          if (className) td.className = className;
+          return td;
+        }
+
+        async function load() {
+          try {
+            const status = await api("/api/status");
+            const list = await api("/api/products");
+            $("status").className = "ok";
+            $("status").textContent =
+              "OK: browser → frontend → backend → database\n" +
+              "frontend pod: " + status.frontend + "\n" +
+              "backend pod: " + status.body.backend + "\n" +
+              "database: " + status.body.database.version + ", " + status.body.database.products + " products";
+            $("rows").replaceChildren();
+            for (const p of list.body.products) {
+              const row = $("rows").insertRow();
+              cell(row, p.id);
+              cell(row, p.name);
+              cell(row, p.price.toFixed(2), "num");
+              const button = document.createElement("button");
+              button.textContent = "Delete";
+              button.onclick = () => change("/api/products/" + p.id, { method: "DELETE" });
+              cell(row, "").appendChild(button);
+            }
+          } catch (err) {
+            $("status").className = "bad";
+            $("status").textContent = "Failed: " + err.message;
+          }
+        }
+
+        async function change(path, options) {
+          try {
+            await api(path, options);
+            await load();
+          } catch (err) {
+            $("status").className = "bad";
+            $("status").textContent = "Failed: " + err.message;
+          }
+        }
+
+        $("add").onsubmit = async (event) => {
+          event.preventDefault();
+          await change("/api/products", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ name: $("name").value, price: Number($("price").value) }),
+          });
+          event.target.reset();
+        };
+        $("refresh").onclick = load;
+        load();
+      </script>
+    </body>
+    </html>
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  labels:
+    app: frontend
+spec:
+  replicas: {{ .Values.frontend.replicas }}
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+      annotations:
+        # nginx reads its config at start, so replace the Pods when it changes.
+        checksum/config: {{ printf "%s %v" .Values.frontend.title .Values.backend.servicePort | sha256sum }}
+    spec:
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: nginx
+          image: {{ .Values.frontend.image | quote }}
+          ports:
+            - name: http
+              containerPort: 80
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.frontend.resources | nindent 12 }}
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+            - name: html
+              mountPath: /usr/share/nginx/html
+              readOnly: true
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: frontend-nginx
+        - name: html
+          configMap:
+            name: frontend-html
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+spec:
+  selector:
+    app: frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: frontend
+spec:
+  rules:
+    - {{- with .Values.ingress.host }}
+      host: {{ . | quote }}
+      {{- end }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  name: http

@@ -21,7 +21,27 @@ CONTAINER_ENGINE  ?= $(shell { podman info >/dev/null 2>&1 && command -v podman;
 
 RUNTIME ?= podman
 
-.PHONY: all build check-static build-ctrl-image lint test-unit test-race test-quadlet test-e2e tidy clean
+# Example release deployed by the demo-* targets.
+DIST_DIR       ?= dist
+DEMO_CHART     ?= examples/two-tier
+DEMO_RELEASE   ?= two-tier
+DEMO_HTTP_PORT ?= 18080
+DEMO_ARGS      ?=
+DEMO_PACKAGE    = $(DIST_DIR)/$(notdir $(DEMO_CHART))-$(shell awk '/^version:/{print $$2}' $(DEMO_CHART)/Chart.yaml).tgz
+
+# Example frontend + API + PostgreSQL release deployed by the shop-* targets.
+# The backend tag follows its sources, so a code change rolls the Pods.
+SHOP_CHART      ?= examples/shop
+SHOP_RELEASE    ?= shop
+SHOP_HTTP_PORT  ?= 18082
+SHOP_ARGS       ?=
+SHOP_REPOSITORY := localhost/kube-compose-examples/shop-backend
+SHOP_TAG         = $(shell cat $(SHOP_CHART)/backend/app.py $(SHOP_CHART)/backend/Containerfile | git hash-object --stdin | cut -c1-12)
+SHOP_PACKAGE     = $(DIST_DIR)/$(notdir $(SHOP_CHART))-$(shell awk '/^version:/{print $$2}' $(SHOP_CHART)/Chart.yaml).tgz
+
+.PHONY: all build check-static build-ctrl-image lint test-unit test-race test-quadlet test-e2e \
+	demo-package demo-install demo-test demo-uninstall \
+	shop-image shop-install shop-test shop-uninstall tidy clean
 
 all: build
 
@@ -83,9 +103,61 @@ test-e2e: build
 		KUBE_COMPOSE_CTRL_IMAGE=$(CTRL_IMAGE) \
 		$(GO) test -tags e2e -count=1 -timeout $(E2E_TIMEOUT) $(if $(E2E_RUN),-run '$(E2E_RUN)') -v ./test/e2e/...
 
+# Lints the example chart and packages it into $(DIST_DIR). Needs the helm
+# CLI for packaging only; kube-compose itself never calls it.
+demo-package: build
+	$(BIN_DIR)/kube-compose lint $(DEMO_CHART) --strict
+	@mkdir -p $(DIST_DIR)
+	helm package $(DEMO_CHART) -d $(DIST_DIR)
+
+# Builds the binaries and the kc-ctrl image, then installs or upgrades the
+# packaged chart. Extra `upgrade` flags go in DEMO_ARGS; without value
+# flags the previous values are reused, as with Helm.
+demo-install: demo-package
+	$(MAKE) build-ctrl-image CONTAINER_ENGINE=$(RUNTIME)
+	$(BIN_DIR)/kube-compose upgrade --install $(DEMO_RELEASE) $(DEMO_PACKAGE) \
+		--runtime $(RUNTIME) --ctrl-image $(CTRL_IMAGE) \
+		--ingress-http-port $(DEMO_HTTP_PORT) --wait $(DEMO_ARGS)
+
+# One request through the Ingress; passes only if the frontend reached the
+# backend and the backend reached the frontend.
+demo-test:
+	@out=$$(curl -fsS --max-time 10 http://localhost:$(DEMO_HTTP_PORT)/) || exit 1; \
+	echo "$$out"; \
+	echo "$$out" | grep -q '^backend message:' && echo "$$out" | grep -q '^backend->frontend: ok' \
+		|| { echo "error: the services are not talking to each other" >&2; exit 1; }
+
+demo-uninstall:
+	$(BIN_DIR)/kube-compose uninstall $(DEMO_RELEASE) --runtime $(RUNTIME)
+
+# Builds the backend image into the selected runtime's own image store.
+shop-image:
+	$(RUNTIME) build -f $(SHOP_CHART)/backend/Containerfile \
+		-t $(SHOP_REPOSITORY):$(SHOP_TAG) $(SHOP_CHART)/backend
+
+# Builds everything, packages the chart and deploys (or upgrades) it. The
+# database volume survives upgrades and shop-uninstall.
+shop-install: build shop-image
+	$(MAKE) build-ctrl-image CONTAINER_ENGINE=$(RUNTIME)
+	$(BIN_DIR)/kube-compose lint $(SHOP_CHART) --strict
+	@mkdir -p $(DIST_DIR)
+	helm package $(SHOP_CHART) -d $(DIST_DIR)
+	$(BIN_DIR)/kube-compose upgrade --install $(SHOP_RELEASE) $(SHOP_PACKAGE) \
+		--runtime $(RUNTIME) --ctrl-image $(CTRL_IMAGE) \
+		--set-string backend.image.tag=$(SHOP_TAG) \
+		--ingress-http-port $(SHOP_HTTP_PORT) --wait $(SHOP_ARGS)
+
+# Reads, writes and deletes a database row through the exposed frontend.
+shop-test:
+	@bash $(SHOP_CHART)/test.sh http://localhost:$(SHOP_HTTP_PORT)
+
+# Add SHOP_ARGS=--volumes to delete the database as well.
+shop-uninstall:
+	$(BIN_DIR)/kube-compose uninstall $(SHOP_RELEASE) --runtime $(RUNTIME) $(SHOP_ARGS)
+
 tidy:
 	$(GO) mod tidy
 
 clean:
 	$(GO) clean
-	rm -f $(BIN_DIR)/kube-compose $(BIN_DIR)/kc-ctrl
+	rm -f $(BIN_DIR)/kube-compose $(BIN_DIR)/kc-ctrl $(DIST_DIR)/*.tgz

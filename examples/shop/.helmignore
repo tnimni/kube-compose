@@ -1,0 +1,4 @@
+# Image source and test script; they are not part of the chart.
+backend/
+test.sh
+.DS_Store

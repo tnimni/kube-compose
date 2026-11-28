@@ -1,0 +1,112 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: db-credentials
+type: Opaque
+stringData:
+  password: {{ .Values.db.password | quote }}
+---
+# postgres runs these scripts once, when its data volume is empty.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: db-init
+data:
+  01-schema.sql: |
+    CREATE TABLE products (
+      id         SERIAL PRIMARY KEY,
+      name       TEXT          NOT NULL,
+      price      NUMERIC(10,2) NOT NULL CHECK (price >= 0),
+      created_at TIMESTAMPTZ   NOT NULL DEFAULT now()
+    );
+  02-seed.sql: |
+    INSERT INTO products (name, price) VALUES
+      ('Mechanical keyboard', 89.90),
+      ('Wireless mouse',      34.50),
+      ('27-inch monitor',    249.00),
+      ('USB-C dock',         129.00),
+      ('Noise-cancelling headphones', 199.99);
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: db
+  labels:
+    app: db
+spec:
+  serviceName: db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: db
+  template:
+    metadata:
+      labels:
+        app: db
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: postgres
+          image: {{ .Values.db.image | quote }}
+          env:
+            - name: POSTGRES_DB
+              value: {{ .Values.db.name | quote }}
+            - name: POSTGRES_USER
+              value: {{ .Values.db.user | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: db-credentials
+                  key: password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          # The server used while the init scripts run does not listen on
+          # TCP, so an open port means the seed data is in place.
+          startupProbe:
+            tcpSocket:
+              port: postgres
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket:
+              port: postgres
+            periodSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", {{ .Values.db.user | quote }}]
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.db.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: init
+          configMap:
+            name: db-init
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: {{ .Values.db.storage }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: db
+spec:
+  selector:
+    app: db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres

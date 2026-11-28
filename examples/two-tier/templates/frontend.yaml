@@ -1,0 +1,118 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: frontend-www
+data:
+  healthz: "ok\n"
+  # httpd runs cgi-bin/index.cgi for "/". It calls the backend through its
+  # Service name and returns 502 when the backend cannot be reached.
+  index.cgi: |
+    #!/bin/sh
+    if ! reply=$(wget -q -T 5 -O - http://backend:${BACKEND_PORT}/cgi-bin/info); then
+      printf 'Status: 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\n'
+      echo "frontend pod $(hostname): backend unreachable"
+      exit 0
+    fi
+    printf 'Content-Type: text/plain\r\n\r\n'
+    echo "frontend pod:      $(hostname)"
+    echo "frontend greeting: ${GREETING}"
+    echo "$reply"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  labels:
+    app: frontend
+spec:
+  replicas: {{ .Values.frontend.replicas }}
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+      annotations:
+        checksum/config: {{ .Values.frontend | toJson | sha256sum }}
+    spec:
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        runAsNonRoot: true
+      containers:
+        - name: frontend
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          command: ["httpd", "-f", "-p", "8080", "-h", "/www"]
+          env:
+            - name: GREETING
+              value: {{ .Values.frontend.greeting | quote }}
+            - name: BACKEND_PORT
+              value: {{ .Values.backend.servicePort | quote }}
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: www
+              mountPath: /www
+              readOnly: true
+      volumes:
+        - name: www
+          configMap:
+            name: frontend-www
+            defaultMode: 0555
+            items:
+              - key: healthz
+                path: healthz
+              - key: index.cgi
+                path: cgi-bin/index.cgi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+spec:
+  type: ClusterIP
+  selector:
+    app: frontend
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: frontend
+spec:
+  rules:
+    - {{- with .Values.ingress.host }}
+      host: {{ . | quote }}
+      {{- end }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  name: http

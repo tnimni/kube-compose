@@ -1,0 +1,37 @@
+db:
+  image: docker.io/library/postgres:17-alpine
+  name: shop
+  user: shop
+  # Development default. Override it for anything that matters.
+  password: shop-dev-password
+  storage: 256Mi
+  resources:
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+backend:
+  # Built from ./backend by `make shop-image`; it is not in any registry.
+  image:
+    repository: localhost/kube-compose-examples/shop-backend
+    tag: "0.1.0"
+  replicas: 2
+  # Service port. Avoid 8080, 8443 and 19090 (used by kc-ctrl).
+  servicePort: 9000
+  resources:
+    limits:
+      cpu: 300m
+      memory: 96Mi
+
+frontend:
+  image: docker.io/library/nginx:1.27-alpine
+  replicas: 2
+  title: "kube-compose shop"
+  resources:
+    limits:
+      cpu: 200m
+      memory: 64Mi
+
+ingress:
+  # Empty matches any Host header, so http://localhost:<port>/ works.
+  host: ""

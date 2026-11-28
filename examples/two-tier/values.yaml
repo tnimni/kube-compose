@@ -1,0 +1,24 @@
+image:
+  repository: docker.io/library/busybox
+  tag: "1.36.1"
+
+frontend:
+  replicas: 2
+  # Shown in the frontend's response; change it to trigger a rolling update.
+  greeting: "hello from the frontend"
+
+backend:
+  replicas: 2
+  message: "hello from the backend"
+  # Service port. Do not use 8080, 8443 or 19090: kc-ctrl listens on those on
+  # every address, so a Service on one of them gets no listener of its own.
+  servicePort: 9000
+
+ingress:
+  # Empty matches any Host header, so http://localhost:<port>/ works.
+  host: ""
+
+resources:
+  limits:
+    cpu: 200m
+    memory: 32Mi
