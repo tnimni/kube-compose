@@ -12,6 +12,10 @@ balancing, Ingress and readiness probes.
 You need Go, `make`, and either rootless Podman or Docker 26+. On macOS, start
 the Podman Machine (`podman machine start`) or Docker Desktop first.
 
+Download a binary from the
+[releases page](https://github.com/tnimni/kube-compose/releases) (see the
+[README](README.md#install)), or build it:
+
 ```bash
 make build                       # bin/kube-compose
 export PATH="$PWD/bin:$PATH"
@@ -38,7 +42,8 @@ published image. The example `make` targets build and use a local image with
 
 To publish a new version, raise `CTRL_VERSION` in the `Makefile` and
 `CtrlImage` in `internal/version`, log in with `podman login docker.io`, then run
-`make push-ctrl-image`.
+`make push-ctrl-image`. `make release-binaries` builds the archives of the
+matching GitHub release.
 
 ## Quick start
 
@@ -221,13 +226,7 @@ or `deploy`, not both.
 
 ## Not supported
 
-- CronJobs are not scheduled, although `lint` lists them as supported.
-- Ingress `tls.secretName` is ignored: HTTPS serves a self-signed certificate.
-  ACME cannot be enabled.
-- `NodePort`, `HTTPRoute` and `ExternalName` do not work.
-- `pre-delete` and `post-delete` hooks do not run.
-- HPA, PodDisruptionBudget, RBAC, NetworkPolicy, quotas and scheduling fields
-  are ignored. `--strict` makes ignored items an error.
+See [Gaps](README.md#gaps) in the README.
 
 ## Manual testing with the example chart
 

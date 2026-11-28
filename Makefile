@@ -17,7 +17,7 @@ CTRL_PLATFORMS     ?= linux/amd64,linux/arm64
 
 LDFLAGS      = -s -w -X $(PKG)/internal/version.Version=$(VERSION) -X $(PKG)/internal/version.Commit=$(COMMIT) \
 	-X $(PKG)/internal/version.CtrlImage=$(CTRL_RELEASE_IMAGE)
-GOFLAGS_BIN := -trimpath -ldflags '$(LDFLAGS)'
+GOFLAGS_BIN  = -trimpath -ldflags '$(LDFLAGS)'
 
 CTRL_IMAGE        ?= localhost/kube-compose/kc-ctrl:$(VERSION)
 CTRL_IMAGE_MAX_MB ?= 15
@@ -51,7 +51,7 @@ SHOP_REPOSITORY := localhost/kube-compose-examples/shop-backend
 SHOP_TAG         = $(shell cat $(SHOP_CHART)/backend/app.py $(SHOP_CHART)/backend/Containerfile | git hash-object --stdin | cut -c1-12)
 SHOP_PACKAGE     = $(DIST_DIR)/$(notdir $(SHOP_CHART))-$(shell awk '/^version:/{print $$2}' $(SHOP_CHART)/Chart.yaml).tgz
 
-.PHONY: all build check-static build-ctrl-image build-ctrl-release push-ctrl-image lint test-unit test-race test-quadlet test-e2e \
+.PHONY: all build check-static release-binaries build-ctrl-image build-ctrl-release push-ctrl-image lint test-unit test-race test-quadlet test-e2e \
 	demo-package demo-install demo-test demo-uninstall \
 	shop-image shop-install shop-test shop-uninstall tidy clean
 
@@ -66,6 +66,28 @@ build:
 # statically linked ELF executables.
 check-static: build
 	./scripts/check-static.sh $(BIN_DIR)
+
+# Cross-compiles the kube-compose archives of a GitHub release into
+# $(RELEASE_DIR), with their SHA-256 checksums.
+RELEASE_VERSION   ?= v$(CTRL_VERSION)
+RELEASE_PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
+RELEASE_DIR        = $(DIST_DIR)/release
+# Keep the builder's user and group out of the archives.
+TAR_OWNER = $(shell tar --version | grep -q bsdtar && echo --uid 0 --gid 0 --uname root --gname root || echo --owner=0 --group=0 --numeric-owner)
+
+release-binaries: VERSION = $(RELEASE_VERSION)
+release-binaries:
+	rm -f $(RELEASE_DIR)/*.tar.gz $(RELEASE_DIR)/checksums.txt
+	@set -e; for platform in $(RELEASE_PLATFORMS); do \
+		os=$${platform%/*}; arch=$${platform#*/}; \
+		name=kube-compose_$(RELEASE_VERSION)_$${os}_$${arch}; \
+		mkdir -p $(RELEASE_DIR)/$$name; \
+		echo "building $$name"; \
+		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build $(GOFLAGS_BIN) -o $(RELEASE_DIR)/$$name/kube-compose ./cmd/kube-compose; \
+		cp README.md USAGE.md $(RELEASE_DIR)/$$name/; \
+		COPYFILE_DISABLE=1 tar $(TAR_OWNER) -C $(RELEASE_DIR) -czf $(RELEASE_DIR)/$$name.tar.gz $$name; \
+	done
+	cd $(RELEASE_DIR) && shasum -a 256 *.tar.gz > checksums.txt && cat checksums.txt
 
 build-ctrl-image:
 	@test -n "$(CONTAINER_ENGINE)" || { echo "error: podman or docker is required" >&2; exit 1; }
