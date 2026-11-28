@@ -51,7 +51,7 @@ SHOP_REPOSITORY := localhost/kube-compose-examples/shop-backend
 SHOP_TAG         = $(shell cat $(SHOP_CHART)/backend/app.py $(SHOP_CHART)/backend/Containerfile | git hash-object --stdin | cut -c1-12)
 SHOP_PACKAGE     = $(DIST_DIR)/$(notdir $(SHOP_CHART))-$(shell awk '/^version:/{print $$2}' $(SHOP_CHART)/Chart.yaml).tgz
 
-.PHONY: all build check-static release-binaries build-ctrl-image build-ctrl-release push-ctrl-image lint test-unit test-race test-quadlet test-e2e \
+.PHONY: all build check-static release-binaries print-ctrl-image build-ctrl-image build-ctrl-release push-ctrl-image lint test-unit test-race test-quadlet test-e2e \
 	demo-package demo-install demo-test demo-uninstall \
 	shop-image shop-install shop-test shop-uninstall tidy clean
 
@@ -88,6 +88,10 @@ release-binaries:
 		COPYFILE_DISABLE=1 tar $(TAR_OWNER) -C $(RELEASE_DIR) -czf $(RELEASE_DIR)/$$name.tar.gz $$name; \
 	done
 	cd $(RELEASE_DIR) && shasum -a 256 *.tar.gz > checksums.txt && cat checksums.txt
+
+# The published image that release binaries pull by default.
+print-ctrl-image:
+	@echo $(CTRL_RELEASE_IMAGE)
 
 build-ctrl-image:
 	@test -n "$(CONTAINER_ENGINE)" || { echo "error: podman or docker is required" >&2; exit 1; }
