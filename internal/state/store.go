@@ -4,7 +4,7 @@
 //
 // The database file is opened for the duration of a single transaction
 // only. bbolt holds an exclusive flock while a file is open, so keeping it
-// open for a long-running `up` would block every other command (`ps`,
+// open for a long-running `upgrade` would block every other command (`list`,
 // `history`, ...). Long-lived mutual exclusion between commands is
 // provided by the release lock records instead (see Store.Lock).
 package state

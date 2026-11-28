@@ -267,8 +267,9 @@ func TestAtomicInstallFailureUninstalls(t *testing.T) {
 	if _, _, err := f.InspectNetwork(context.Background(), NetworkName("c")); !errors.Is(err, runtime.ErrNotFound) {
 		t.Error("network left behind")
 	}
-	if s := statuses(t, store, "c"); strings.Join(s, ",") != "failed" {
-		t.Errorf("history %v", s)
+	// As with Helm, a rolled-back install leaves no release behind.
+	if h, err := store.History("c"); !errors.Is(err, state.ErrNotFound) {
+		t.Errorf("history %v, %v", h, err)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -16,20 +17,24 @@ import (
 
 // chartFlags are shared by every command that renders a chart.
 type chartFlags struct {
-	release   string
 	namespace string
 	version   string
 	plainHTTP bool
-	upgrade   bool
 	values    helm.ValueOptions
+	// release and upgrade come from the command's arguments and the
+	// release history; previous and strategy drive value reuse.
+	release  string
+	upgrade  bool
+	previous *helm.PreviousValues
+	strategy helm.ValueStrategy
+	flags    *pflag.FlagSet
 }
 
 func (f *chartFlags) register(fs *pflag.FlagSet) {
-	fs.StringVar(&f.release, "release", "", "release name (default: chart name)")
+	f.flags = fs
 	fs.StringVarP(&f.namespace, "namespace", "n", helm.DefaultNamespace, "namespace for namespaced resources")
 	fs.StringVar(&f.version, "version", "", "chart version for oci:// references without a tag")
 	fs.BoolVar(&f.plainHTTP, "plain-http", false, "use plain HTTP for oci:// registries")
-	fs.BoolVar(&f.upgrade, "upgrade", false, "render as an upgrade (.Release.IsUpgrade, pre/post-upgrade hooks)")
 	fs.StringArrayVarP(&f.values.ValueFiles, "values", "f", nil, "values YAML file (repeatable, merged in order)")
 	fs.StringArrayVar(&f.values.Values, "set", nil, "set values on the command line (key1=val1,key2=val2)")
 	fs.StringArrayVar(&f.values.StringValues, "set-string", nil, "set STRING values on the command line")
@@ -55,6 +60,8 @@ func (f *chartFlags) load(ctx context.Context, ref string, progress io.Writer) (
 		Namespace:   f.namespace,
 		IsUpgrade:   f.upgrade,
 		Values:      f.values,
+		Previous:    f.previous,
+		Strategy:    f.strategy,
 	})
 	if err != nil {
 		return nil, err
@@ -69,6 +76,13 @@ func (f *chartFlags) load(ctx context.Context, ref string, progress io.Writer) (
 	return &loaded{rendered: r, release: rel}, nil
 }
 
+// templateReleaseName is `helm template`'s default release name.
+const templateReleaseName = "release-name"
+
+func registerIsUpgrade(fs *pflag.FlagSet, f *chartFlags) {
+	fs.BoolVar(&f.upgrade, "is-upgrade", false, "render as an upgrade (.Release.IsUpgrade, pre/post-upgrade hooks)")
+}
+
 func newTemplateCmd() *cobra.Command {
 	var (
 		f        chartFlags
@@ -76,14 +90,19 @@ func newTemplateCmd() *cobra.Command {
 		noHooks  bool
 	)
 	cmd := &cobra.Command{
-		Use:   "template <chart>",
+		Use:   "template [NAME] CHART",
 		Short: "Render a chart locally and print the manifests",
 		Long: `Render a chart (directory, .tgz or oci:// reference) with the embedded Helm
-SDK and print the resulting manifests. values.local.yaml in the chart
-directory is merged automatically unless --no-local-values is given.`,
-		Args: cobra.ExactArgs(1),
+SDK and print the resulting manifests. NAME defaults to "release-name".
+values.local.yaml in the chart directory is merged automatically unless
+--no-local-values is given.`,
+		Args: cobra.RangeArgs(1, 2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			l, err := f.load(cmd.Context(), args[0], cmd.ErrOrStderr())
+			f.release = templateReleaseName
+			if len(args) == 2 {
+				f.release = args[0]
+			}
+			l, err := f.load(cmd.Context(), args[len(args)-1], cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
@@ -99,6 +118,7 @@ directory is merged automatically unless --no-local-values is given.`,
 		},
 	}
 	f.register(cmd.Flags())
+	registerIsUpgrade(cmd.Flags(), &f)
 	cmd.Flags().BoolVar(&showPlan, "plan", false, "print the dependency-ordered apply plan instead of manifests")
 	cmd.Flags().BoolVar(&noHooks, "no-hooks", false, "omit hook manifests")
 	return cmd
@@ -141,17 +161,22 @@ func newLintCmd() *cobra.Command {
 		f       chartFlags
 		strict  bool
 		verbose bool
+		ignored bool
+		output  string
 	)
 	cmd := &cobra.Command{
-		Use:   "lint <chart>",
+		Use:   "lint CHART",
 		Short: "Check a chart for kube-compose compatibility",
 		Long: `Render a chart and report each resource as Supported, Degraded or
 Unsupported. Unsupported resources (HPA, PDB, RBAC, PriorityClass, affinity,
 ...) are ignored at runtime; --strict makes them an error (exit code 1).
-Use of Helm's lookup function is reported as a WARN because rendering is
-offline.`,
+--ignored lists only those. Use of Helm's lookup function is reported as a
+WARN because rendering is offline.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := checkOutput(output); err != nil {
+				return err
+			}
 			l, err := f.load(cmd.Context(), args[0], cmd.ErrOrStderr())
 			if err != nil {
 				return err
@@ -162,18 +187,46 @@ offline.`,
 			}
 			report := k8s.Lint(l.release, plan)
 			out := cmd.OutOrStdout()
-			if err := report.Write(out, verbose); err != nil {
-				return err
+			if ignored {
+				err = writeIgnored(out, report, output)
+			} else if output == "json" {
+				err = writeJSON(out, report.Diagnostics)
+			} else if err = report.Write(out, verbose); err == nil {
+				_, err = fmt.Fprintf(out, "%d supported, %d degraded, %d unsupported\n",
+					report.Count(k8s.Supported), report.Count(k8s.Degraded), report.Count(k8s.Unsupported))
 			}
-			if _, err := fmt.Fprintf(out, "%d supported, %d degraded, %d unsupported\n",
-				report.Count(k8s.Supported), report.Count(k8s.Degraded), report.Count(k8s.Unsupported)); err != nil {
+			if err != nil {
 				return err
 			}
 			return report.Err(strict)
 		},
 	}
 	f.register(cmd.Flags())
+	registerIsUpgrade(cmd.Flags(), &f)
 	cmd.Flags().BoolVar(&strict, "strict", false, "fail (exit 1) if any resource or field is unsupported")
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "also print INFO diagnostics for supported resources")
+	cmd.Flags().BoolVar(&ignored, "ignored", false, "list only resources and fields that are ignored (no-ops)")
+	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table or json")
 	return cmd
+}
+
+// writeIgnored lists what kube-compose does not apply.
+func writeIgnored(w io.Writer, report *k8s.Report, output string) error {
+	diags := report.Ignored()
+	if output == "json" {
+		if diags == nil {
+			diags = []k8s.Diagnostic{}
+		}
+		return writeJSON(w, diags)
+	}
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "OBJECT\tSTATUS\tREASON")
+	for _, d := range diags {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", d.Object, d.Status, d.Message)
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintf(w, "%d ignored item(s)\n", len(diags))
+	return err
 }

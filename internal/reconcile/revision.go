@@ -192,7 +192,8 @@ func (d *Deployer) rollbackLocked(ctx context.Context, release string, to int) (
 	rev, err := d.opts.Store.CreateRevision(state.Revision{
 		Release: release, Namespace: target.Namespace, Status: state.StatusPendingRollback,
 		Chart: target.Chart, ChartVersion: target.ChartVersion, AppVersion: target.AppVersion,
-		Values: target.Values, Manifest: target.Manifest, Hooks: target.Hooks, Rendered: target.Rendered,
+		Values: target.Values, ExplicitValues: target.ExplicitValues, ComputedValues: target.ComputedValues,
+		Notes: target.Notes, Manifest: target.Manifest, Hooks: target.Hooks, Rendered: target.Rendered,
 		SpecHashes: target.SpecHashes, Description: desc, Runtime: d.opts.Runtime.Name(),
 	})
 	if err != nil {

@@ -1,4 +1,4 @@
-// Command kube-compose is a docker compose replacement driven by Helm charts.
+// Command kube-compose runs Helm charts on one machine with Helm-style commands.
 package main
 
 import (
@@ -20,16 +20,21 @@ func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:   "kube-compose",
 		Short: "Run Helm charts locally as Podman Pods or Docker container groups",
-		Long: `kube-compose is a single-binary docker compose replacement whose only input
-is Helm charts. Workloads run as native Podman Pods (or Docker pause-linked
+		Long: `kube-compose runs Helm charts on one machine, with Helm's commands and no
+cluster. Workloads run as native Podman Pods (or Docker pause-linked
 container groups) alongside an unprivileged kc-ctrl management pod that
-provides Service DNS, proxying, Ingress, probes and CronJobs.`,
+provides Service DNS, proxying, Ingress and probes.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       version.String(),
 	}
-	root.AddCommand(newVersionCmd(), newTemplateCmd(), newLintCmd(), newInspectCmd(), newUpCmd(), newDiffCmd(),
-		newDownCmd(), newPsCmd(), newLogsCmd(), newExecCmd(), newHistoryCmd(), newRollbackCmd(),
+	root.AddCommand(
+		// As in Helm.
+		newInstallCmd(), newUpgradeCmd(), newUninstallCmd(), newRollbackCmd(), newListCmd(), newStatusCmd(),
+		newHistoryCmd(), newGetCmd(), newShowCmd(), newTemplateCmd(), newLintCmd(), newVersionCmd(),
+		// As in the helm-diff plugin and kubectl.
+		newDiffCmd(), newLogsCmd(), newExecCmd(),
+		// kube-compose only.
 		newDeployCmd(), newSystemdPrepareCmd(), newDoctorCmd())
 	return root
 }
@@ -63,7 +68,7 @@ func main() {
 }
 
 // notifyContext returns a context cancelled by the first SIGINT or
-// SIGTERM, so a running `up` stops at its next step, cleans up (removing
+// SIGTERM, so a running `upgrade` stops at its next step, cleans up (removing
 // surge Pods, or rolling back with --atomic) and releases the release
 // lock. A second signal exits at once. sig returns the first signal
 // received, if any.

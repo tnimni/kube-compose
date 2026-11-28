@@ -38,7 +38,7 @@ Defined in PLAN.md §5; create them verbatim in Phase 0. Do not change their sem
 - **Service VIPs:** deterministic per release (default `10.96.0.0/16`) and stable across upgrades.
 - **Probes:** `kc-ctrl` evaluates startup and readiness (startup gates readiness); liveness maps to runtime healthchecks. Headless Services resolve only to ready Pod IPs.
 - **Ordering:** initContainers run sequentially to exit `0` before main containers; StatefulSets start in ordinal order with stable per-ordinal volumes; Helm hooks run synchronously in weight order and honor `hook-delete-policy`.
-- **Unsupported resources** (HPA, PDB, RBAC, PriorityClass, Affinity): logged no-op, visible in `inspect --ignored`, error under `--strict`.
+- **Unsupported resources** (HPA, PDB, RBAC, PriorityClass, Affinity): logged no-op, visible in `lint --ignored`, error under `--strict`.
 
 ## High-risk edge cases
 

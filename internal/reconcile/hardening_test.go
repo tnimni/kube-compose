@@ -58,7 +58,7 @@ func TestLockContention(t *testing.T) {
 	f := newFakeRuntime(t)
 	d, store := newTestDeployer(t, f)
 	ctx := context.Background()
-	held, err := store.TryLock("lk", state.LockOptions{Owner: "kube-compose up", NoRefresh: true})
+	held, err := store.TryLock("lk", state.LockOptions{Owner: "kube-compose upgrade", NoRefresh: true})
 	if err != nil {
 		t.Fatal(err)
 	}

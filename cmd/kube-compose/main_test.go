@@ -44,7 +44,7 @@ func run(t *testing.T, args ...string) (string, error) {
 }
 
 func TestTemplateCommand(t *testing.T) {
-	out, err := run(t, "template", "../../test/charts/ingress-probes", "--release", "demo")
+	out, err := run(t, "template", "demo", "../../test/charts/ingress-probes")
 	if err != nil {
 		t.Fatalf("template: %v\n%s", err, out)
 	}

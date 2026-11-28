@@ -79,7 +79,7 @@ func TestInterruptAndLockContention(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, h.bin, "up", chart("ingress-probes"), "--release", rel, "--timeout", "4m", //nolint:gosec // binary under test
+	cmd := exec.CommandContext(ctx, h.bin, "upgrade", rel, chart("ingress-probes"), "--timeout", "4m", //nolint:gosec // binary under test
 		"--set", "hooks.enabled=false", "--set", "appVersion=v2", "--set", "readyDelaySeconds=900")
 	cmd.Env = h.env()
 	var out syncBuffer
@@ -96,22 +96,22 @@ func TestInterruptAndLockContention(t *testing.T) {
 		return nil
 	})
 
-	locked, err := h.run("down", rel, "--grace", "1")
+	locked, err := h.run("uninstall", rel, "--grace", "1")
 	if err == nil || !strings.Contains(locked, "is locked by") || !strings.Contains(locked, "--lock-timeout") {
-		t.Errorf("down during up must fail on the lock: err=%v\n%s", err, locked)
+		t.Errorf("uninstall during upgrade must fail on the lock: err=%v\n%s", err, locked)
 	}
 
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
 	err = cmd.Wait()
-	t.Logf("$ kube-compose up (interrupted)\n%s", out.String())
+	t.Logf("$ kube-compose upgrade (interrupted)\n%s", out.String())
 	var ee *exec.ExitError
 	if !errors.As(err, &ee) || ee.ExitCode() != 130 {
-		t.Fatalf("interrupted up: want exit code 130, got %v", err)
+		t.Fatalf("interrupted upgrade: want exit code 130, got %v", err)
 	}
 	if o := out.String(); !strings.Contains(o, "interrupt received") || !strings.Contains(o, "removing 1 surge pod") {
-		t.Errorf("interrupted up output lacks the cleanup")
+		t.Errorf("interrupted upgrade output lacks the cleanup")
 	}
 	after := podIDs(h.podsOf(rel, "api-"))
 	if len(after) != len(before) {
@@ -127,5 +127,5 @@ func TestInterruptAndLockContention(t *testing.T) {
 		t.Errorf("history must record the interrupted revision as failed:\n%s", hist)
 	}
 	// The lock was released: an immediate command succeeds.
-	h.mustRun("up", chart("ingress-probes"), "--release", rel, "--timeout", "3m", "--set", "hooks.enabled=false")
+	h.mustRun("upgrade", rel, chart("ingress-probes"), "--timeout", "3m", "--set", "hooks.enabled=false")
 }

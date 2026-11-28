@@ -33,8 +33,38 @@ type ValueOptions struct {
 	NoLocalValues bool
 }
 
+// ValueStrategy selects how an upgrade combines new values with those of
+// the previous revision.
+type ValueStrategy int
+
+// Value strategies, as Helm's upgrade flags.
+const (
+	// ReuseIfNoneGiven reuses the previous values when no -f or --set
+	// flag is given, and otherwise replaces them (Helm's default).
+	ReuseIfNoneGiven ValueStrategy = iota
+	// ResetValues ignores the previous values (--reset-values).
+	ResetValues
+	// ReuseValues merges new values over the previous ones and keeps the
+	// previous chart defaults (--reuse-values).
+	ReuseValues
+	// ResetThenReuseValues takes the new chart defaults, then merges the
+	// previous and new values (--reset-then-reuse-values).
+	ResetThenReuseValues
+)
+
+// PreviousValues are the values of the revision being upgraded.
+type PreviousValues struct {
+	// Explicit are the values given with -f and --set flags.
+	Explicit map[string]any
+	// Computed are all values, coalesced with that chart's defaults.
+	Computed map[string]any
+}
+
 // RenderOptions configures a render.
 type RenderOptions struct {
+	// Previous holds the values of the upgraded revision, if any.
+	Previous    *PreviousValues
+	Strategy    ValueStrategy
 	ReleaseName string
 	Namespace   string
 	Revision    int
@@ -107,6 +137,11 @@ type Rendered struct {
 	// Values are the user-supplied values after merging (not coalesced
 	// with chart defaults).
 	Values map[string]any
+	// ExplicitValues are the part of Values that came from -f and --set
+	// flags, including reused ones.
+	ExplicitValues map[string]any
+	// ComputedValues are Values coalesced with the chart defaults.
+	ComputedValues map[string]any
 	// ValueFiles lists the values files that were merged, in order,
 	// including an auto-detected values.local.yaml.
 	ValueFiles []string
@@ -197,9 +232,12 @@ func Render(ctx context.Context, ch *chartv2.Chart, src Source, opts RenderOptio
 		return nil, fmt.Errorf("chart %s has type %q and is not installable", ch.Name(), ch.Metadata.Type)
 	}
 
-	userVals, files, err := MergeValues(src, opts.Values)
+	userVals, explicit, files, err := resolveValues(src, opts)
 	if err != nil {
 		return nil, fmt.Errorf("merge values: %w", err)
+	}
+	if opts.Strategy == ReuseValues && opts.Previous != nil && opts.Previous.Computed != nil {
+		ch.Values = opts.Previous.Computed
 	}
 	if err := chartutil.ProcessDependencies(ch, userVals); err != nil {
 		return nil, fmt.Errorf("process dependencies: %w", err)
@@ -212,6 +250,11 @@ func Render(ctx context.Context, ch *chartv2.Chart, src Source, opts RenderOptio
 		IsUpgrade: opts.IsUpgrade,
 	}
 	renderVals, err := util.ToRenderValuesWithSchemaValidation(ch, userVals, relOpts, common.DefaultCapabilities, opts.SkipSchemaValidation)
+	if err != nil {
+		return nil, fmt.Errorf("compose values: %w", err)
+	}
+
+	computed, err := util.CoalesceValues(ch, userVals)
 	if err != nil {
 		return nil, fmt.Errorf("compose values: %w", err)
 	}
@@ -229,13 +272,15 @@ func Render(ctx context.Context, ch *chartv2.Chart, src Source, opts RenderOptio
 	}
 
 	r := &Rendered{
-		Chart:       ch,
-		ReleaseName: opts.ReleaseName,
-		Namespace:   opts.Namespace,
-		Values:      userVals,
-		ValueFiles:  files,
-		Notes:       notes,
-		Templates:   collectTemplates(ch, ""),
+		Chart:          ch,
+		ReleaseName:    opts.ReleaseName,
+		Namespace:      opts.Namespace,
+		Values:         userVals,
+		ExplicitValues: explicit,
+		ComputedValues: computed,
+		ValueFiles:     files,
+		Notes:          notes,
+		Templates:      collectTemplates(ch, ""),
 	}
 	for _, m := range ms {
 		r.Manifests = append(r.Manifests, Manifest{Path: m.Name, Content: m.Content})

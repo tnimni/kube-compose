@@ -134,6 +134,9 @@ type Input struct {
 	Atomic bool
 	// Wait blocks until every workload Pod is Ready.
 	Wait bool
+	// Check, if set, runs once the release lock is held; an error aborts
+	// before anything changes.
+	Check func() error
 }
 
 // Result summarizes an applied release.
@@ -188,11 +191,20 @@ type session struct {
 // the old Pods are drained and stopped.
 func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 	rel := in.Release
-	lock, err := d.lock(ctx, rel.Name, "kube-compose up")
+	owner := "kube-compose install"
+	if in.Upgrade {
+		owner = "kube-compose upgrade"
+	}
+	lock, err := d.lock(ctx, rel.Name, owner)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = lock.Unlock() }()
+	if in.Check != nil {
+		if err := in.Check(); err != nil {
+			return nil, err
+		}
+	}
 	if err := CheckRuntimeTarget(d.opts.Store, rel.Name); err != nil {
 		return nil, err
 	}
@@ -242,7 +254,7 @@ func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 	defer cancel()
 	if prevErr == nil {
 		d.progress("release %s revision %d failed: %v", rel.Name, rev.Number, err)
-		d.progress("rolling back to revision %d (--atomic)", prev.Number)
+		d.progress("rolling back to revision %d (--rollback-on-failure)", prev.Number)
 		rb, rbErr := d.rollbackLocked(rctx, rel.Name, prev.Number)
 		if rbErr != nil {
 			return nil, fmt.Errorf("%w; rollback to revision %d also failed: %w", err, prev.Number, rbErr)
@@ -250,11 +262,14 @@ func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 		return nil, fmt.Errorf("%w: revision %d failed, revision %d restores revision %d: %w",
 			ErrRolledBack, rev.Number, rb.Revision, prev.Number, err)
 	}
-	d.progress("release %s failed on install: %v; uninstalling (--atomic)", rel.Name, err)
+	d.progress("release %s failed on install: %v; uninstalling (--rollback-on-failure)", rel.Name, err)
 	if derr := d.down(rctx, rel.Name, DownOptions{Grace: 5}); derr != nil {
 		return nil, fmt.Errorf("%w; uninstall also failed: %w", err, derr)
 	}
-	_ = d.opts.Store.SetStatus(rel.Name, rev.Number, state.StatusFailed, fmt.Sprintf("Install failed and was uninstalled: %v", err))
+	// Like Helm, a rolled-back install leaves no release behind.
+	if derr := d.opts.Store.DeleteRelease(rel.Name); derr != nil {
+		return nil, fmt.Errorf("%w; removing the release record also failed: %w", err, derr)
+	}
 	return nil, fmt.Errorf("%w (uninstalled): %w", ErrRolledBack, err)
 }
 
@@ -302,7 +317,7 @@ func (d *Deployer) checkRuntime(release string) error {
 		have = "podman" // revisions recorded before Docker support
 	}
 	if want := d.opts.Runtime.Name(); have != want {
-		return fmt.Errorf("%w: %s (revision %d) runs on %s, not %s; pass --runtime %s, or `kube-compose down %s --runtime %s` first",
+		return fmt.Errorf("%w: %s (revision %d) runs on %s, not %s; pass --runtime %s, or `kube-compose uninstall %s --runtime %s` first",
 			ErrRuntimeMismatch, release, rev.Number, have, want, have, release, have)
 	}
 	return nil
@@ -314,14 +329,14 @@ var ErrSystemdRelease = errors.New("release is deployed as systemd units")
 
 // CheckRuntimeTarget fails when release is deployed with
 // `deploy --target systemd`: systemd owns its Pods and would restart
-// whatever up, rollback or down changed.
+// whatever upgrade, rollback or uninstall changed through the runtime API.
 func CheckRuntimeTarget(store *state.Store, release string) error {
 	rev, err := store.DeployedRevision(release)
 	if err != nil || rev.Target != state.TargetSystemd {
 		return nil //nolint:nilerr // no deployed revision: nothing to protect
 	}
 	return fmt.Errorf("%w: %s (revision %d) is managed by systemd; use `kube-compose deploy --target systemd` "+
-		"to change it or `kube-compose deploy --target systemd --uninstall %s` to remove it", ErrSystemdRelease, release, rev.Number, release)
+		"to change it or `kube-compose uninstall %s` to remove it", ErrSystemdRelease, release, rev.Number, release)
 }
 
 // NewRevision builds the pending revision record of a rendered release:
@@ -340,6 +355,13 @@ func NewRevision(in *Input) state.Revision {
 		if b, err := json.Marshal(r.Values); err == nil {
 			rev.Values = b
 		}
+		if b, err := json.Marshal(r.ExplicitValues); err == nil {
+			rev.ExplicitValues = b
+		}
+		if b, err := json.Marshal(r.ComputedValues); err == nil {
+			rev.ComputedValues = b
+		}
+		rev.Notes = r.Notes
 		var m, h strings.Builder
 		for _, x := range r.Manifests {
 			fmt.Fprintf(&m, "---\n# Source: %s\n%s\n", x.Path, strings.TrimSpace(x.Content))
@@ -469,7 +491,7 @@ func keys[V any](m map[string]V) []string {
 // Surge Pods that never became Service endpoints are removed and kc-ctrl
 // gets a config without them, so the release keeps serving from the Pods
 // it served before. Pods already receiving traffic are kept; the next
-// `up` reconciles them.
+// `upgrade` reconciles them.
 func (s *session) cleanupInterrupted() {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), time.Minute)
 	defer cancel()
@@ -525,13 +547,13 @@ func (d *Deployer) ensureNetwork(ctx context.Context, rel *k8s.Release, caps run
 			return nil, fmt.Errorf("network %s: subnet %q: %w", name, info.Subnet, perr)
 		}
 		// The VIP mode of an existing network is fixed; changing it
-		// requires `down` first.
+		// requires `uninstall` first.
 		existingMode := VIPMode(info.Labels[LabelVIPMode])
 		if existingMode == "" {
 			existingMode = mode
 		}
 		if d.opts.VIPMode != "" && d.opts.VIPMode != VIPModeAuto && d.opts.VIPMode != existingMode {
-			return nil, fmt.Errorf("network %s uses --vip-mode=%s; run `kube-compose down %s` to change it", name, existingMode, rel.Name)
+			return nil, fmt.Errorf("network %s uses --vip-mode=%s; run `kube-compose uninstall %s` to change it", name, existingMode, rel.Name)
 		}
 		return NewLayout(name, subnet, existingMode, d.opts.ServiceCIDR)
 	case !errors.Is(err, runtime.ErrNotFound):
@@ -562,7 +584,7 @@ func (d *Deployer) allocateVIPs(rel *k8s.Release, l *Layout) (map[string]netip.A
 	vips, err := d.opts.Store.AllocateVIPs(rel.Name, l.ServiceCIDR.String(), ServiceKeys(rel))
 	if errors.Is(err, state.ErrCIDRChanged) {
 		return nil, fmt.Errorf("%w: release %s has Service IPs from another CIDR (VIP mode changed?); "+
-			"run `kube-compose down %s` first", err, rel.Name, rel.Name)
+			"run `kube-compose uninstall %s` first", err, rel.Name, rel.Name)
 	}
 	return vips, err
 }
@@ -1090,19 +1112,26 @@ func (s *session) removeOrphans(ctx context.Context, existing []runtime.PodStatu
 	return s.retire(ctx, stale...)
 }
 
-// ---- down ----
+// ---- uninstall ----
 
 // DownOptions control Down.
 type DownOptions struct {
 	// RemoveVolumes also deletes PersistentVolumeClaim volumes.
 	RemoveVolumes bool
-	Grace         int
+	// KeepHistory records the release as uninstalled instead of deleting
+	// its history.
+	KeepHistory bool
+	Grace       int
 }
 
-// Down stops and removes every runtime resource of a release, keeping
-// PVC volumes unless RemoveVolumes is set.
+// ErrReleaseNotFound is returned when there is nothing to uninstall.
+var ErrReleaseNotFound = errors.New("release: not found")
+
+// Down uninstalls a release: it stops and removes every runtime resource,
+// keeping PVC volumes unless RemoveVolumes is set, then deletes the
+// release history unless KeepHistory is set.
 func (d *Deployer) Down(ctx context.Context, release string, opts DownOptions) error {
-	lock, err := d.lock(ctx, release, "kube-compose down")
+	lock, err := d.lock(ctx, release, "kube-compose uninstall")
 	if err != nil {
 		return err
 	}
@@ -1113,11 +1142,48 @@ func (d *Deployer) Down(ctx context.Context, release string, opts DownOptions) e
 	if err := d.checkRuntime(release); err != nil {
 		return err
 	}
+	latest, err := d.opts.Store.LatestRevision(release)
+	recorded := err == nil
+	switch {
+	case errors.Is(err, state.ErrNotFound):
+		if err := d.checkLeftovers(ctx, release, opts.RemoveVolumes); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	case latest.Status == state.StatusUninstalled && opts.KeepHistory:
+		return fmt.Errorf("release %s is already uninstalled", release)
+	}
 	if err := d.down(ctx, release, opts); err != nil {
 		return err
 	}
-	if latest, err := d.opts.Store.LatestRevision(release); err == nil {
-		_ = d.opts.Store.SetStatus(release, latest.Number, state.StatusUninstalled, "Uninstalled by down")
+	switch {
+	case !recorded:
+		return nil
+	case opts.KeepHistory:
+		return d.opts.Store.SetStatus(release, latest.Number, state.StatusUninstalled, "Uninstallation complete")
+	}
+	return d.opts.Store.DeleteRelease(release)
+}
+
+// checkLeftovers reports whether a release without any history still has
+// something to remove: Pods (e.g. after losing the state database), or
+// volumes when they are to be removed.
+func (d *Deployer) checkLeftovers(ctx context.Context, release string, volumes bool) error {
+	pods, err := d.opts.Runtime.ListPods(ctx, release)
+	if err != nil || len(pods) > 0 {
+		return err
+	}
+	vols, err := d.opts.Runtime.ListVolumes(ctx, release)
+	if err != nil {
+		return err
+	}
+	switch {
+	case len(vols) == 0:
+		return fmt.Errorf("uninstall %s: %w", release, ErrReleaseNotFound)
+	case !volumes:
+		return fmt.Errorf("uninstall %s: %w (%d volume(s) remain; pass --volumes to delete them)",
+			release, ErrReleaseNotFound, len(vols))
 	}
 	return nil
 }
@@ -1172,7 +1238,7 @@ func (d *Deployer) down(ctx context.Context, release string, opts DownOptions) e
 		return err
 	}
 	// The network is gone, so no Pod references the Service IPs; the
-	// next `up` may even pick another VIP mode. Allocations are
+	// next install may even pick another VIP mode. Allocations are
 	// hash-preferred, so the same IPs come back when the CIDR is reused.
 	_, err = d.opts.Store.PruneVIPs(release, nil)
 	return err

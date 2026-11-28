@@ -31,12 +31,13 @@ import (
 )
 
 type systemdFlags struct {
-	target           string
-	outputDir        string
-	daemonReload     bool
+	target    string
+	outputDir string
+	// daemonReload is nil until set; see runDeploy and runUndeploy.
+	daemonReload     *bool
 	start            bool
-	uninstall        bool
 	volumes          bool
+	keepHistory      bool
 	podmanPath       string
 	socket           string
 	ctrlImage        string
@@ -51,12 +52,14 @@ type systemdFlags struct {
 
 func newDeployCmd() *cobra.Command {
 	var (
-		cf chartFlags
-		sf systemdFlags
+		cf           chartFlags
+		sf           systemdFlags
+		vf           valueFlags
+		daemonReload bool
 	)
 	cmd := &cobra.Command{
-		Use:   "deploy <chart> --target systemd",
-		Short: "Compile a chart into Podman Quadlet units for systemd (production)",
+		Use:   "deploy RELEASE CHART --target systemd",
+		Short: "Install or upgrade a release as Podman Quadlet units (production)",
 		Long: `Compile a rendered chart and its kc-ctrl management Pod into Podman Quadlet
 units and install them for systemd:
 
@@ -82,29 +85,28 @@ configuration are written to the host on deploy. A reboot empties tmpfs, so
 releases with Secrets run ` + "`kube-compose systemd-prepare`" + ` before the network starts.
 Helm hooks and Jobs are not compiled into units; they are listed instead.
 
---uninstall <release> stops the units, removes them and the release's files.`,
-		Args: cobra.ExactArgs(1),
+Values are reused as by upgrade. Remove the release with "uninstall".`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if sf.target != "systemd" {
-				return fmt.Errorf("--target %q: only \"systemd\" is supported (use `kube-compose up` for the runtime API)", sf.target)
+				return fmt.Errorf("--target %q: only \"systemd\" is supported (use `kube-compose install` for the runtime API)", sf.target)
 			}
+			reload := daemonReload
 			if !cmd.Flags().Changed("daemon-reload") {
-				sf.daemonReload = sf.outputDir == ""
+				reload = sf.outputDir == ""
 			}
-			if sf.uninstall {
-				return runUndeploy(cmd.Context(), cmd.OutOrStdout(), args[0], &sf)
-			}
-			return runDeploy(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], &cf, &sf)
+			sf.daemonReload = &reload
+			cf.strategy = vf.strategy()
+			return runDeploy(cmd.Context(), cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], args[1], &cf, &sf)
 		},
 	}
 	cf.register(cmd.Flags())
+	vf.register(cmd)
 	fs := cmd.Flags()
 	fs.StringVar(&sf.target, "target", "", "deployment target: systemd (Podman Quadlet units)")
 	fs.StringVar(&sf.outputDir, "output-dir", "", "write units here instead of the systemd Quadlet directory")
-	fs.BoolVar(&sf.daemonReload, "daemon-reload", true, "run systemctl [--user] daemon-reload (default: true unless --output-dir)")
+	fs.BoolVar(&daemonReload, "daemon-reload", true, "run systemctl [--user] daemon-reload (default: true unless --output-dir)")
 	fs.BoolVar(&sf.start, "start", false, "start the release's Pods and restart those whose units changed")
-	fs.BoolVar(&sf.uninstall, "uninstall", false, "stop and remove the units and files of the release named by the argument")
-	fs.BoolVar(&sf.volumes, "volumes", false, "with --uninstall, also remove PersistentVolumeClaim volumes")
 	fs.StringVar(&sf.podmanPath, "podman", quadlet.DefaultPodmanPath, "podman binary used by initContainer commands")
 	fs.StringVar(&sf.socket, "socket", "", "Podman API socket used to detect host capabilities (optional)")
 	fs.StringVar(&sf.ctrlImage, "ctrl-image", envOr("KUBE_COMPOSE_CTRL_IMAGE", defaultCtrlImage()), "kc-ctrl image")
@@ -189,11 +191,19 @@ func readIntFile(path string, def int) int {
 	return n
 }
 
-func runDeploy(ctx context.Context, out, errOut io.Writer, ref string, cf *chartFlags, sf *systemdFlags) error {
+func runDeploy(ctx context.Context, out, errOut io.Writer, release, ref string, cf *chartFlags, sf *systemdFlags) error {
 	if goruntime.GOOS != "linux" && sf.outputDir == "" {
 		return errors.New("--target systemd installs units only on Linux; pass --output-dir to just generate them")
 	}
-	p, err := prepare(ctx, errOut, ref, cf, sf.strict)
+	rec, err := lookupRelease(release)
+	if err != nil {
+		return err
+	}
+	if rec.live() && rec.base.Target != state.TargetSystemd {
+		return fmt.Errorf("release %s (revision %d) is running through the runtime API; run `kube-compose uninstall %s` first",
+			release, rec.base.Number, release)
+	}
+	p, err := prepare(ctx, errOut, ref, cf, sf.strict, rec)
 	if err != nil {
 		return err
 	}
@@ -207,12 +217,11 @@ func runDeploy(ctx context.Context, out, errOut io.Writer, ref string, cf *chart
 		return err
 	}
 	defer func() { _ = lock.Unlock() }()
+	if err := rec.unchanged(); err != nil {
+		return err
+	}
 	var prevCfg *quadlet.Config
-	if prev, err := store.DeployedRevision(rel.Name); err == nil {
-		if prev.Target != state.TargetSystemd {
-			return fmt.Errorf("release %s (revision %d) is running through the runtime API; run `kube-compose down %s` first",
-				rel.Name, prev.Number, rel.Name)
-		}
+	if prev, err := store.DeployedRevision(rel.Name); err == nil && prev.Target == state.TargetSystemd {
 		var c quadlet.Config
 		if err := json.Unmarshal(prev.TargetConfig, &c); err == nil {
 			prevCfg = &c
@@ -247,7 +256,7 @@ func runDeploy(ctx context.Context, out, errOut io.Writer, ref string, cf *chart
 	}
 	vips, err := store.AllocateVIPs(rel.Name, l.ServiceCIDR.String(), reconcile.ServiceKeys(rel))
 	if errors.Is(err, state.ErrCIDRChanged) {
-		return fmt.Errorf("%w: run `kube-compose deploy --target systemd --uninstall %s` to change the VIP mode", err, rel.Name)
+		return fmt.Errorf("%w: run `kube-compose uninstall %s` to change the VIP mode", err, rel.Name)
 	} else if err != nil {
 		return err
 	}
@@ -309,7 +318,7 @@ func runDeploy(ctx context.Context, out, errOut io.Writer, ref string, cf *chart
 		fmt.Fprintf(out, "  removed %s\n", n)
 	}
 	services := res.Services()
-	if sf.daemonReload {
+	if *sf.daemonReload {
 		// Pods whose units were removed keep running until stopped.
 		for _, n := range wr.Removed {
 			if strings.HasSuffix(n, ".pod") {
@@ -325,7 +334,7 @@ func runDeploy(ctx context.Context, out, errOut io.Writer, ref string, cf *chart
 		fmt.Fprintf(out, "next: systemctl %sdaemon-reload\n", userFlag(scope))
 	}
 	if sf.start {
-		if !sf.daemonReload {
+		if !*sf.daemonReload {
 			return errors.New("--start needs --daemon-reload")
 		}
 		restart := res.ChangedPods(wr.Updated)
@@ -461,7 +470,7 @@ func runUndeploy(ctx context.Context, out io.Writer, release string, sf *systemd
 	if err != nil {
 		return err
 	}
-	lock, err := store.TryLock(release, state.LockOptions{Owner: "kube-compose deploy --uninstall"})
+	lock, err := store.TryLock(release, state.LockOptions{Owner: "kube-compose uninstall"})
 	if err != nil {
 		return err
 	}
@@ -471,7 +480,7 @@ func runUndeploy(ctx context.Context, out io.Writer, release string, sf *systemd
 		return fmt.Errorf("release %s: %w", release, err)
 	}
 	if rev.Target != state.TargetSystemd {
-		return fmt.Errorf("release %s is not deployed as systemd units; use `kube-compose down %s`", release, release)
+		return fmt.Errorf("release %s is not deployed as systemd units", release)
 	}
 	var cfg quadlet.Config
 	if err := json.Unmarshal(rev.TargetConfig, &cfg); err != nil {
@@ -481,18 +490,19 @@ func runUndeploy(ctx context.Context, out io.Writer, release string, sf *systemd
 	if err != nil {
 		return err
 	}
+	// systemd only reads the default directory: units written elsewhere
+	// (--output-dir) are removed without calling systemctl.
+	reload := cfg.UnitDir == "" || cfg.UnitDir == scope.unitDir
+	if sf.daemonReload != nil {
+		reload = *sf.daemonReload
+	}
 	if cfg.UnitDir != "" {
 		scope.unitDir = cfg.UnitDir
-	}
-	if sf.outputDir != "" {
-		if scope.unitDir, err = filepath.Abs(sf.outputDir); err != nil {
-			return err
-		}
 	}
 	// Stop Pods (their containers are BindsTo= them) before the units
 	// go: applications first, kc-ctrl, then the network and volumes.
 	var all []string
-	if sf.daemonReload {
+	if reload {
 		var pods, rest []string
 		entries, _ := os.ReadDir(scope.unitDir)
 		for _, e := range entries {
@@ -520,7 +530,7 @@ func runUndeploy(ctx context.Context, out io.Writer, release string, sf *systemd
 	if err != nil {
 		return err
 	}
-	if sf.daemonReload {
+	if reload {
 		if err := scope.systemctl(ctx, out, "daemon-reload"); err != nil {
 			return err
 		}
@@ -569,10 +579,15 @@ func runUndeploy(ctx context.Context, out io.Writer, release string, sf *systemd
 	if _, err := store.PruneVIPs(release, nil); err != nil {
 		return err
 	}
-	if err := store.SetStatus(release, rev.Number, state.StatusUninstalled, "Uninstalled (systemd)"); err != nil {
+	if sf.keepHistory {
+		err = store.SetStatus(release, rev.Number, state.StatusUninstalled, "Uninstallation complete (systemd)")
+	} else {
+		err = store.DeleteRelease(release)
+	}
+	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "release %s uninstalled: %d units removed from %s\n", release, len(removed), scope.unitDir)
+	fmt.Fprintf(out, "release %q uninstalled: %d units removed from %s\n", release, len(removed), scope.unitDir)
 	return nil
 }
 

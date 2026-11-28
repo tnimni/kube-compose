@@ -15,7 +15,7 @@ import (
 
 // TestDeploySystemdLifecycle drives `deploy --target systemd` without
 // systemd: install, upgrade (a removed replica), the runtime-API guard,
-// the boot-time systemd-prepare, and --uninstall.
+// the boot-time systemd-prepare, and uninstall.
 func TestDeploySystemdLifecycle(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv(dataDirEnv, filepath.Join(root, "data", "kube-compose"))
@@ -26,9 +26,9 @@ func TestDeploySystemdLifecycle(t *testing.T) {
 	secrets := filepath.Join(root, "secrets")
 	chart := filepath.Join("..", "..", "test", "charts", "minimal-web")
 	common := []string{"--target", "systemd", "--output-dir", units, "--secret-dir", secrets, "--allow-disk-secrets",
-		"--release", "shop", "--vip-mode", "secondary", "--ctrl-image", "localhost/kube-compose/kc-ctrl:test"}
+		"--vip-mode", "secondary", "--ctrl-image", "localhost/kube-compose/kc-ctrl:test"}
 
-	out, err := run(t, append([]string{"deploy", chart}, common...)...)
+	out, err := run(t, append([]string{"deploy", "shop", chart}, common...)...)
 	if err != nil {
 		t.Fatalf("deploy: %v\n%s", err, out)
 	}
@@ -51,7 +51,7 @@ func TestDeploySystemdLifecycle(t *testing.T) {
 		t.Fatalf("Secret volume not materialized: %q, %v", b, err)
 	}
 
-	out, err = run(t, append([]string{"deploy", chart, "--set", "replicas=1"}, common...)...)
+	out, err = run(t, append([]string{"deploy", "shop", chart, "--set", "replicas=1"}, common...)...)
 	if err != nil {
 		t.Fatalf("upgrade: %v\n%s", err, out)
 	}
@@ -95,7 +95,7 @@ func TestDeploySystemdLifecycle(t *testing.T) {
 		t.Errorf("network unit does not run systemd-prepare:\n%s", network)
 	}
 
-	out, err = run(t, "deploy", "shop", "--target", "systemd", "--uninstall", "--output-dir", units)
+	out, err = run(t, "uninstall", "shop", "--keep-history")
 	if err != nil {
 		t.Fatalf("uninstall: %v\n%s", err, out)
 	}
@@ -112,7 +112,7 @@ func TestDeploySystemdLifecycle(t *testing.T) {
 }
 
 func TestDeployRequiresSystemdTarget(t *testing.T) {
-	if _, err := run(t, "deploy", "x", "--target", "kubernetes"); err == nil || !strings.Contains(err.Error(), "only \"systemd\"") {
+	if _, err := run(t, "deploy", "x", "chart", "--target", "kubernetes"); err == nil || !strings.Contains(err.Error(), "only \"systemd\"") {
 		t.Fatalf("want a target error, got %v", err)
 	}
 }

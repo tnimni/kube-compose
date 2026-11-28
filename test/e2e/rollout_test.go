@@ -269,7 +269,7 @@ func TestIngressProbesRollout(t *testing.T) {
 	ld := startLoad(port, host, 10)
 	time.Sleep(2 * time.Second)
 	// The Ingress port flag is not repeated: the upgrade must keep kc-ctrl.
-	out := h.mustRun("up", chart("ingress-probes"), "--release", rel, "--timeout", "3m", "--set", "appVersion=v2")
+	out := h.mustRun("upgrade", rel, chart("ingress-probes"), "--timeout", "3m", "--set", "appVersion=v2")
 	time.Sleep(2 * time.Second)
 	ld.assertNoFailures(t, 100)
 
@@ -306,7 +306,7 @@ func TestIngressProbesRollout(t *testing.T) {
 	if s := statusesOf(h.history(rel)); s != "1:superseded,2:deployed" {
 		t.Errorf("history %s", s)
 	}
-	if out := h.mustRun("diff", chart("ingress-probes"), "--release", rel, "--set", "appVersion=v2"); !strings.Contains(out, "0 to create, 0 to update, 0 to delete, 2 unchanged") {
+	if out := h.mustRun("diff", "upgrade", rel, chart("ingress-probes"), "--set", "appVersion=v2"); !strings.Contains(out, "0 to create, 0 to update, 0 to delete, 2 unchanged") {
 		t.Errorf("diff after upgrade should be empty:\n%s", out)
 	}
 	h.assertOwnership(rel)
@@ -321,7 +321,7 @@ func TestBadRolloutAtomic(t *testing.T) {
 	rel := releaseName("bad")
 	port := freePort(t)
 	const host = "bad.localtest.me"
-	h.up("bad-rollout", rel, "--ingress-http-port", strconv.Itoa(port), "--atomic")
+	h.up("bad-rollout", rel, "--ingress-http-port", strconv.Itoa(port), "--rollback-on-failure")
 	h.waitBody(port, host, "v1")
 	before := h.podsOf(rel, "bad-")
 	if len(before) != 2 {
@@ -330,12 +330,12 @@ func TestBadRolloutAtomic(t *testing.T) {
 
 	ld := startLoad(port, host, 10)
 	time.Sleep(time.Second)
-	out, err := h.run("up", chart("bad-rollout"), "--release", rel, "--timeout", "3m", "--atomic",
+	out, err := h.run("upgrade", rel, chart("bad-rollout"), "--timeout", "3m", "--rollback-on-failure",
 		"--set", "failReadiness=true", "--set", "appVersion=v2")
 	time.Sleep(2 * time.Second)
 	ld.assertNoFailures(t, 300)
 	if err == nil {
-		t.Fatalf("up --atomic with a failing readiness probe must fail:\n%s", out)
+		t.Fatalf("upgrade --rollback-on-failure with a failing readiness probe must fail:\n%s", out)
 	}
 	if !strings.Contains(out, "rolled back") || !strings.Contains(out, "not Ready") {
 		t.Errorf("error should report the unready pod and the rollback:\n%s", out)

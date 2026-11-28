@@ -39,6 +39,14 @@ type Revision struct {
 	Description  string         `json:"description,omitempty"`
 	// Values are the merged user-supplied values, as JSON.
 	Values json.RawMessage `json:"values,omitempty"`
+	// ExplicitValues are the values given with -f and --set flags (not
+	// values.local.yaml); an upgrade without new values reuses them.
+	ExplicitValues json.RawMessage `json:"explicitValues,omitempty"`
+	// ComputedValues are Values coalesced with the chart defaults, as
+	// shown by `get values --all` and reused by --reuse-values.
+	ComputedValues json.RawMessage `json:"computedValues,omitempty"`
+	// Notes is the rendered NOTES.txt.
+	Notes string `json:"notes,omitempty"`
 	// Manifest is the rendered non-hook manifest stream.
 	Manifest string `json:"manifest"`
 	// Hooks is the rendered hook manifest stream.
@@ -52,9 +60,9 @@ type Revision struct {
 	// owned by the reconciler.
 	Rendered json.RawMessage `json:"rendered,omitempty"`
 	// Target is where the revision was deployed: "" (the runtime API,
-	// `up`) or TargetSystemd (`deploy --target systemd`).
+	// `install` and `upgrade`) or TargetSystemd (`deploy --target systemd`).
 	Target string `json:"target,omitempty"`
-	// Runtime is the container runtime that ran an `up` revision
+	// Runtime is the container runtime that ran an `install` revision
 	// ("podman" or "docker"; empty in revisions recorded before Docker
 	// support, which were all Podman).
 	Runtime string `json:"runtime,omitempty"`

@@ -76,7 +76,7 @@ func (r *Report) Count(s Status) int {
 }
 
 // Ignored returns diagnostics for objects and fields that kube-compose
-// does not apply (Unsupported), for `inspect --ignored`.
+// does not apply (Unsupported), for `lint --ignored`.
 func (r *Report) Ignored() []Diagnostic {
 	var out []Diagnostic
 	for _, d := range r.Diagnostics {

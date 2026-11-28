@@ -19,7 +19,6 @@ import (
 	"golang.org/x/term"
 
 	"github.com/kube-compose/kube-compose/internal/ctrl/status"
-	"github.com/kube-compose/kube-compose/internal/k8s"
 	"github.com/kube-compose/kube-compose/internal/reconcile"
 	"github.com/kube-compose/kube-compose/internal/runtime"
 	"github.com/kube-compose/kube-compose/internal/state"
@@ -47,26 +46,45 @@ func writeJSON(w io.Writer, v any) error {
 // ---- diff ----
 
 func newDiffCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "diff",
+		Short: "Preview changes without applying them",
+	}
+	cmd.AddCommand(newDiffUpgradeCmd())
+	return cmd
+}
+
+func newDiffUpgradeCmd() *cobra.Command {
 	var (
 		cf        chartFlags
 		rf        runtimeFlags
 		df        deployFlags
+		vf        valueFlags
 		output    string
 		unchanged bool
+		install   bool
 	)
 	cmd := &cobra.Command{
-		Use:   "diff <chart>",
-		Short: "Preview the runtime changes `up` would make",
-		Long: `Render a chart and compare it with the release's running, labeled Pods.
-Each Pod is reported as Create (+), Update (~, old Pod replaced by a new
-one through a rolling update), Delete (-) or Unchanged (=); hooks and Jobs
-that would run are listed with >. Nothing is changed.`,
-		Args: cobra.ExactArgs(1),
+		Use:   "upgrade RELEASE CHART",
+		Short: "Preview the runtime changes an upgrade would make",
+		Long: `Render a chart as "upgrade" would and compare it with the release's running,
+labeled Pods. Each Pod is reported as Create (+), Update (~, old Pod replaced
+by a new one through a rolling update), Delete (-) or Unchanged (=); hooks and
+Jobs that would run are listed with >. Nothing is changed.`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := checkOutput(output); err != nil {
 				return err
 			}
-			p, err := prepare(cmd.Context(), cmd.ErrOrStderr(), args[0], &cf, df.strict)
+			rec, err := lookupRelease(args[0])
+			if err != nil {
+				return err
+			}
+			if !rec.live() && !install {
+				return fmt.Errorf("%q has no deployed releases; pass --install to preview an install", rec.name)
+			}
+			cf.strategy = vf.strategy()
+			p, err := prepare(cmd.Context(), cmd.ErrOrStderr(), args[1], &cf, df.strict, rec)
 			if err != nil {
 				return err
 			}
@@ -87,96 +105,26 @@ that would run are listed with >. Nothing is changed.`,
 	cf.register(cmd.Flags())
 	rf.register(cmd.Flags())
 	df.register(cmd.Flags())
+	vf.register(cmd)
 	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table or json")
 	cmd.Flags().BoolVar(&unchanged, "show-unchanged", false, "also list unchanged Pods")
-	return cmd
-}
-
-// ---- inspect ----
-
-func newInspectCmd() *cobra.Command {
-	var (
-		cf      chartFlags
-		ignored bool
-		strict  bool
-		output  string
-	)
-	cmd := &cobra.Command{
-		Use:   "inspect <chart>",
-		Short: "Show how kube-compose will treat each resource of a chart",
-		Long: `Render a chart and print its apply plan and compatibility diagnostics.
-With --ignored only the resources and fields kube-compose does not apply
-(HPA, PDB, RBAC, PriorityClass, affinity, ...) are listed. --strict exits
-1 when there are any.`,
-		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := checkOutput(output); err != nil {
-				return err
-			}
-			l, err := cf.load(cmd.Context(), args[0], cmd.ErrOrStderr())
-			if err != nil {
-				return err
-			}
-			plan, err := k8s.BuildPlan(l.release, k8s.PlanOptions{Upgrade: cf.upgrade})
-			if err != nil {
-				return err
-			}
-			report := k8s.Lint(l.release, plan)
-			out := cmd.OutOrStdout()
-			if ignored {
-				diags := report.Ignored()
-				if output == "json" {
-					if diags == nil {
-						diags = []k8s.Diagnostic{}
-					}
-					if err := writeJSON(out, diags); err != nil {
-						return err
-					}
-				} else {
-					tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-					fmt.Fprintln(tw, "OBJECT\tSTATUS\tREASON")
-					for _, d := range diags {
-						fmt.Fprintf(tw, "%s\t%s\t%s\n", d.Object, d.Status, d.Message)
-					}
-					if err := tw.Flush(); err != nil {
-						return err
-					}
-					fmt.Fprintf(out, "%d ignored item(s)\n", len(diags))
-				}
-				return report.Err(strict)
-			}
-			if output == "json" {
-				if err := writeJSON(out, map[string]any{"plan": plan.IDs(), "diagnostics": report.Diagnostics}); err != nil {
-					return err
-				}
-				return report.Err(strict)
-			}
-			if err := writePlan(out, plan); err != nil {
-				return err
-			}
-			if err := report.Write(out, true); err != nil {
-				return err
-			}
-			fmt.Fprintf(out, "%d supported, %d degraded, %d unsupported\n",
-				report.Count(k8s.Supported), report.Count(k8s.Degraded), report.Count(k8s.Unsupported))
-			return report.Err(strict)
-		},
-	}
-	cf.register(cmd.Flags())
-	cmd.Flags().BoolVar(&ignored, "ignored", false, "list only resources and fields that are ignored (no-ops)")
-	cmd.Flags().BoolVar(&strict, "strict", false, "exit 1 if anything is unsupported")
-	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table or json")
+	cmd.Flags().BoolVarP(&install, "install", "i", false, "also preview a release that does not exist yet")
+	cmd.Flags().BoolVar(&install, "allow-unreleased", false, "alias of --install")
 	return cmd
 }
 
 // ---- history & rollback ----
 
 func newHistoryCmd() *cobra.Command {
-	var output string
+	var (
+		output string
+		limit  int
+	)
 	cmd := &cobra.Command{
-		Use:   "history <release>",
-		Short: "List the revisions of a release",
-		Args:  cobra.ExactArgs(1),
+		Use:     "history RELEASE",
+		Aliases: []string{"hist"},
+		Short:   "List the revisions of a release",
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := checkOutput(output); err != nil {
 				return err
@@ -188,6 +136,9 @@ func newHistoryCmd() *cobra.Command {
 			hist, err := store.History(args[0])
 			if err != nil {
 				return err
+			}
+			if limit > 0 && len(hist) > limit {
+				hist = hist[len(hist)-limit:]
 			}
 			out := cmd.OutOrStdout()
 			if output == "json" {
@@ -216,6 +167,7 @@ func newHistoryCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table or json")
+	cmd.Flags().IntVar(&limit, "max", 256, "maximum number of revisions to show (0 = all)")
 	return cmd
 }
 
@@ -236,14 +188,16 @@ func oneLine(s string) string {
 
 func newRollbackCmd() *cobra.Command {
 	var (
-		rf runtimeFlags
-		df deployFlags
+		rf   runtimeFlags
+		df   deployFlags
+		wait bool
 	)
 	cmd := &cobra.Command{
-		Use:   "rollback <release> [revision]",
+		Use:   "rollback RELEASE [REVISION]",
 		Short: "Roll a release back to an earlier revision",
 		Long: `Re-apply an earlier revision (default: the one before the deployed
-revision) as a new revision, using the same zero-downtime rollout as up.
+revision, also selected by 0) as a new revision, using the same
+zero-downtime rollout as upgrade.
 pre-/post-rollback hooks run in weight order. Ingress host ports of the
 running kc-ctrl are kept unless overridden.`,
 		Args: cobra.RangeArgs(1, 2),
@@ -251,8 +205,8 @@ running kc-ctrl are kept unless overridden.`,
 			to := 0
 			if len(args) == 2 {
 				n, err := strconv.Atoi(args[1])
-				if err != nil || n < 1 {
-					return fmt.Errorf("revision %q: want a positive integer", args[1])
+				if err != nil || n < 0 {
+					return fmt.Errorf("revision %q: want a revision number, or 0 for the previous one", args[1])
 				}
 				to = n
 			}
@@ -264,16 +218,18 @@ running kc-ctrl are kept unless overridden.`,
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "release %s rolled back: revision %d deployed (%d pods)\n", args[0], res.Revision, len(res.Pods))
+			fmt.Fprintf(cmd.OutOrStdout(), "Rollback was a success: release %q is at revision %d (%d pods)\n",
+				args[0], res.Revision, len(res.Pods))
 			return nil
 		},
 	}
 	rf.register(cmd.Flags())
 	df.registerIngress(cmd.Flags())
+	cmd.Flags().BoolVar(&wait, "wait", false, "accepted for Helm compatibility; rollback always waits")
 	return cmd
 }
 
-// ---- ps ----
+// ---- Pod rows (status) ----
 
 type psRow struct {
 	Release   string `json:"release"`
@@ -286,53 +242,6 @@ type psRow struct {
 	IP        string `json:"ip,omitempty"`
 	SpecHash  string `json:"specHash"`
 	Age       string `json:"age"`
-}
-
-func newPsCmd() *cobra.Command {
-	var (
-		rf     runtimeFlags
-		output string
-	)
-	cmd := &cobra.Command{
-		Use:   "ps [release]",
-		Short: "List the Pods of one or every release",
-		Long: `List kube-compose Pods with their state and readiness. READY comes from
-kc-ctrl's startup and readiness probes ("-" when a Pod has none).`,
-		Args: cobra.MaximumNArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if err := checkOutput(output); err != nil {
-				return err
-			}
-			release := ""
-			if len(args) == 1 {
-				release = args[0]
-			}
-			drv, err := rf.openDriver()
-			if err != nil {
-				return err
-			}
-			ctx := cmd.Context()
-			pods, err := drv.ListPods(ctx, release)
-			if err != nil {
-				return err
-			}
-			rows := psRows(ctx, drv, pods)
-			out := cmd.OutOrStdout()
-			if output == "json" {
-				return writeJSON(out, rows)
-			}
-			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "RELEASE\tNAMESPACE\tPOD\tWORKLOAD\tROLE\tSTATUS\tREADY\tIP\tSPEC-HASH\tAGE")
-			for _, r := range rows {
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-					r.Release, r.Namespace, r.Pod, r.Workload, r.Role, r.Status, r.Ready, r.IP, r.SpecHash, r.Age)
-			}
-			return tw.Flush()
-		},
-	}
-	rf.register(cmd.Flags())
-	cmd.Flags().StringVarP(&output, "output", "o", "table", "output format: table or json")
-	return cmd
 }
 
 func psRows(ctx context.Context, drv runtime.Driver, pods []runtime.PodStatus) []psRow {

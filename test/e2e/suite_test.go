@@ -146,15 +146,15 @@ func secretArgs() []string {
 func (h *harness) up(fixture, release string, extra ...string) {
 	h.t.Helper()
 	h.t.Cleanup(func() { h.down(release) })
-	args := append([]string{"up", chart(fixture), "--release", release, "--timeout", "3m"}, extra...)
+	args := append([]string{"upgrade", "--install", release, chart(fixture), "--timeout", "3m"}, extra...)
 	h.mustRun(args...)
 	h.assertOwnership(release)
 }
 
 func (h *harness) down(release string) {
 	h.t.Helper()
-	if _, err := h.run("down", release, "--volumes", "--grace", "2"); err != nil {
-		h.t.Errorf("down %s: %v", release, err)
+	if _, err := h.run("uninstall", release, "--volumes", "--grace", "2", "--ignore-not-found"); err != nil {
+		h.t.Errorf("uninstall %s: %v", release, err)
 	}
 	ctx := context.Background()
 	if pods, err := h.drv.ListPods(ctx, release); err != nil || len(pods) > 0 {
@@ -513,9 +513,9 @@ func TestStatefulHeadless(t *testing.T) {
 		return err
 	})
 
-	// down keeps PVC volumes; up re-attaches each ordinal to its own.
-	h.mustRun("down", rel, "--grace", "2")
-	h.mustRun("up", chart("stateful-headless"), "--release", rel, "--timeout", "3m")
+	// uninstall keeps PVC volumes; install re-attaches each ordinal to its own.
+	h.mustRun("uninstall", rel, "--grace", "2")
+	h.mustRun("install", rel, chart("stateful-headless"), "--timeout", "3m")
 	pods = h.pods(rel)
 	for _, name := range []string{"db-0", "db-1"} {
 		p := pods[name]
@@ -574,12 +574,12 @@ func TestRefusesUnownedNetwork(t *testing.T) {
 		t.Fatalf("create foreign network: HTTP %d", code)
 	}
 	t.Cleanup(func() { h.api(http.MethodDelete, "/networks/"+name, nil, nil) })
-	out, err := h.run("up", chart("init-and-sidecar"), "--release", rel)
+	out, err := h.run("install", rel, chart("init-and-sidecar"))
 	if err == nil || !strings.Contains(out, "not owned") {
-		t.Fatalf("up over a foreign network: err=%v output:\n%s", err, out)
+		t.Fatalf("install over a foreign network: err=%v output:\n%s", err, out)
 	}
-	if _, err := h.run("down", rel); err == nil {
-		t.Fatal("down must refuse to delete a foreign network")
+	if _, err := h.run("uninstall", rel); err == nil {
+		t.Fatal("uninstall must refuse to delete a foreign network")
 	}
 	if _, _, err := h.drv.InspectNetwork(context.Background(), name); errors.Is(err, runtime.ErrNotFound) {
 		t.Fatal("foreign network was deleted")

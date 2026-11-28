@@ -76,7 +76,7 @@ Copy these constraints into `AGENTS.md` / `CLAUDE.md` before beginning Phase 0. 
 | `startupProbe`, `readinessProbe`, `livenessProbe` | Hybrid | `startupProbe` & `readinessProbe` evaluated over bridge network by `kc-ctrl` to gate traffic. `livenessProbe` translated to native runtime healthchecks + restart policy. |
 | `Job`, `CronJob`, Helm Hooks | CLI / `kc-ctrl` | Helm `pre-*`/`post-*` hooks run synchronously by CLI in weight order. `CronJob` schedules managed cleanly. |
 | `resources.limits`, `securityContext` | Native Runtime | Translated to cgroup v2 CPU/memory limits, `--user`, `--read-only`, `--cap-drop`, and `seccomp`. |
-| `HPA`, `PDB`, `RBAC`, `PriorityClass`, `Affinity` | Graceful No-Op | Logged cleanly as degraded/ignored via `kube-compose inspect --ignored` (errors under `--strict`). |
+| `HPA`, `PDB`, `RBAC`, `PriorityClass`, `Affinity` | Graceful No-Op | Logged cleanly as degraded/ignored via `kube-compose lint --ignored` (errors under `--strict`). |
 
 ---
 
@@ -332,8 +332,8 @@ Execute phases strictly in order. **Do not begin Phase $N+1$ until every check i
     * Computes diff between live labeled pods and desired DAG (`Create`, `Update`, `Delete`, `Unchanged`).
     * Executes Helm `pre-install`, `pre-upgrade`, `post-install`, and `post-upgrade` hooks in weight order, honoring `hook-delete-policy`.
     * **Zero-Downtime Rolling Update:** Creates `maxSurge` new Pod(s) -> pushes updated `ctrl-config.json` with new probe targets -> polls `kc-ctrl` `/status` until replacement Pod(s) pass `startupProbe` + `readinessProbe` -> shifts Service/Ingress endpoints -> drains and sends `SIGTERM` to old Pod(s) honoring `terminationGracePeriodSeconds`.
-    * **Atomic Rollback (`--atomic` / `rollback <release> <rev>`):** On probe timeout or hook failure, removes failed surge Pods, restores previous `ctrl-config.json`, and reconciles prior revision.
-  * Complete CLI commands: `up`, `down`, `diff`, `ps`, `logs`, `exec`, `rollback`, `history`, `inspect --ignored`.
+    * **Atomic Rollback (`--rollback-on-failure`, alias `--atomic` / `rollback <release> <rev>`):** On probe timeout or hook failure, removes failed surge Pods, restores previous `ctrl-config.json`, and reconciles prior revision.
+  * Complete CLI commands, named and behaving as Helm's (§7): `install`, `upgrade`, `uninstall`, `rollback`, `list`, `status`, `history`, `get`, `show`, `diff upgrade`, `logs`, `exec`, `lint --ignored`.
 * **Verification Gate:**
   * E2E rollout test runs `ingress-probes` under continuous HTTP load (`10 req/s`), triggers a rolling upgrade, and asserts **0 HTTP 5xx responses** during transition.
   * E2E rollback test deploys `bad-rollout` with `--atomic` and verifies automatic rollback to revision 1 with healthy traffic restored.
@@ -345,14 +345,14 @@ Execute phases strictly in order. **Do not begin Phase $N+1$ until every check i
     * `<release>-<pvc>.volume`
     * `<release>-kc-ctrl.pod` + `.container` (`ReadOnly=true`, `DropCapability=ALL`, `Restart=always`)
     * `<release>-<workload>-<ordinal>.pod` + `.container` (`After=<release>-kc-ctrl.service`, cgroup resource limits, native healthchecks, `ExecStartPre` for `initContainers`)
-  * Wire CLI command: `kube-compose deploy <chart> --target systemd [--output-dir <dir>]` (writes to `/etc/containers/systemd/` or `~/.config/containers/systemd/` and runs `systemctl [--user] daemon-reload`).
+  * Wire CLI command: `kube-compose deploy <release> <chart> --target systemd [--output-dir <dir>]` (writes to `/etc/containers/systemd/` or `~/.config/containers/systemd/` and runs `systemctl [--user] daemon-reload`).
 * **Verification Gate:**
   * Golden-file unit tests validate rendered Quadlet files against Podman's `quadlet --dryrun` generator with zero warnings or errors.
 
 ### Phase 7: Docker Driver Parity & Production Hardening
 * **Scope:**
   * `internal/runtime/docker/`: Pure-Go Docker Engine API Unix socket client implementing `Driver`. Emulates Pods via a minimal `registry.k8s.io/pause:3.10` container per Pod and attaches init/app/sidecar containers via `NetworkMode: "container:<pauseID>"` and `IpcMode: "container:<pauseID>"`.
-  * Hardening: graceful `SIGINT`/`SIGTERM` cancellation during `up`, BoltDB release lock contention handling, and `kube-compose doctor` command checking host prerequisites (runtime socket, `pasta`, cgroup v2, unprivileged port start, `tmpfs`, SELinux).
+  * Hardening: graceful `SIGINT`/`SIGTERM` cancellation during `install` and `upgrade`, BoltDB release lock contention handling, and `kube-compose doctor` command checking host prerequisites (runtime socket, `pasta`, cgroup v2, unprivileged port start, `tmpfs`, SELinux).
 * **Verification Gate:**
   * Full E2E test suite (`minimal-web`, `init-and-sidecar`, `stateful-headless`, `ingress-probes`, `bad-rollout`) passes cleanly against **both** `--runtime podman` and `--runtime docker`.
 
@@ -360,31 +360,37 @@ Execute phases strictly in order. **Do not begin Phase $N+1$ until every check i
 
 ## 7. Target CLI Reference
 
+Commands, argument order and value handling follow Helm. `diff upgrade` follows
+the helm-diff plugin, `logs` and `exec` follow `kubectl`, and `deploy` and
+`doctor` are kube-compose's own.
+
 ```bash
 # Local development (uses values.yaml + auto-merges values.local.yaml if present)
-kube-compose up ./chart
+kube-compose install myapp ./chart
 
 # Dev hot-reload without editing the Helm chart
-kube-compose up ./chart --dev-mount web/app=./src:/app/src
+kube-compose upgrade --install myapp ./chart --dev-mount web/app=./src:/app/src
 
 # Preview exact runtime changes before deploying
-kube-compose diff ./chart -f values.prod.yaml
+kube-compose diff upgrade myapp ./chart -f values.prod.yaml
 
 # Atomic upgrade with zero-downtime rolling updates
-kube-compose up ./chart -f values.prod.yaml --atomic
+kube-compose upgrade myapp ./chart -f values.prod.yaml --rollback-on-failure
 
 # Production single-node deployment via Podman Quadlets + systemd
-kube-compose deploy ./chart -f values.prod.yaml --target systemd
+kube-compose deploy myapp ./chart -f values.prod.yaml --target systemd
 
 # Day-2 operations
-kube-compose ps
+kube-compose list
+kube-compose status myapp
 kube-compose logs -f deployment/api
 kube-compose exec deployment/api -c app -- sh
 kube-compose history myapp
 kube-compose rollback myapp 2
-kube-compose inspect ./chart --ignored
+kube-compose get values myapp
+kube-compose lint ./chart --ignored
 kube-compose doctor
-kube-compose down myapp
+kube-compose uninstall myapp
 ```
 
 ---
