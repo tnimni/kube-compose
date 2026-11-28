@@ -3,22 +3,16 @@
 package podman
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
-	"github.com/kube-compose/kube-compose/internal/runtime"
+	"github.com/kube-compose/kube-compose/internal/runtime/engineapi"
 )
 
 // APIPrefix is the libpod API version every request targets.
@@ -84,146 +78,26 @@ func DiscoverSocket() (string, error) {
 
 // Client is a minimal libpod REST client.
 type Client struct {
-	socket string
-	http   *http.Client
-	// stream is used for long-lived requests (wait, logs, exec, pull).
-	stream *http.Client
+	*engineapi.Client
 }
 
 // NewClient returns a client for the Unix socket at path.
 func NewClient(path string) *Client {
-	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, "unix", path)
-	}
-	tr := &http.Transport{DialContext: dial, MaxIdleConns: 8, IdleConnTimeout: 30 * time.Second}
-	str := &http.Transport{DialContext: dial, DisableKeepAlives: true}
-	return &Client{
-		socket: path,
-		http:   &http.Client{Transport: tr, Timeout: 5 * time.Minute},
-		stream: &http.Client{Transport: str},
-	}
+	return &Client{Client: engineapi.New("podman", path, APIPrefix)}
 }
-
-// Socket returns the socket path.
-func (c *Client) Socket() string { return c.socket }
 
 // APIError is a non-2xx libpod response.
-type APIError struct {
-	Method, Path string
-	Status       int
-	Message      string
-}
+type APIError = engineapi.APIError
 
-func (e *APIError) Error() string {
-	return fmt.Sprintf("podman %s %s: %d %s", e.Method, e.Path, e.Status, e.Message)
-}
-
-// Is maps 404 to runtime.ErrNotFound.
-func (e *APIError) Is(target error) bool {
-	return target == runtime.ErrNotFound && e.Status == http.StatusNotFound
-}
-
-func isStatus(err error, code int) bool {
-	var ae *APIError
-	return errors.As(err, &ae) && ae.Status == code
-}
-
-func (c *Client) newRequest(ctx context.Context, method, path string, q url.Values, body any) (*http.Request, error) {
-	u := "http://d" + APIPrefix + path
-	if len(q) > 0 {
-		u += "?" + q.Encode()
-	}
-	var rd io.Reader = http.NoBody
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return nil, err
-		}
-		rd = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, u, rd)
-	if err != nil {
-		return nil, err
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	return req, nil
-}
-
-func checkResponse(req *http.Request, resp *http.Response) error {
-	if resp.StatusCode < 300 || resp.StatusCode == http.StatusNotModified {
-		return nil
-	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	var m struct {
-		Message string `json:"message"`
-		Cause   string `json:"cause"`
-	}
-	msg := strings.TrimSpace(string(b))
-	if json.Unmarshal(b, &m) == nil && m.Message != "" {
-		msg = m.Message
-	}
-	return &APIError{Method: req.Method, Path: req.URL.Path, Status: resp.StatusCode, Message: msg}
-}
-
-// do performs a request and decodes a JSON response into out (if non-nil).
 func (c *Client) do(ctx context.Context, method, path string, q url.Values, body, out any) error {
-	req, err := c.newRequest(ctx, method, path, q, body)
-	if err != nil {
-		return err
-	}
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return fmt.Errorf("podman %s %s: %w", method, path, err)
-	}
-	defer resp.Body.Close()
-	if err := checkResponse(req, resp); err != nil {
-		return err
-	}
-	if out == nil || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		return nil
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("podman %s %s: decode response: %w", method, path, err)
-	}
-	return nil
+	return c.Do(ctx, method, path, q, body, out)
 }
 
-// openStream performs a request on the non-pooled client and returns the
-// open response; the caller closes the body.
 func (c *Client) openStream(ctx context.Context, method, path string, q url.Values, body any) (*http.Response, error) {
-	req, err := c.newRequest(ctx, method, path, q, body)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.stream.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("podman %s %s: %w", method, path, err)
-	}
-	if err := checkResponse(req, resp); err != nil {
-		return nil, errors.Join(err, resp.Body.Close())
-	}
-	return resp, nil
+	return c.OpenStream(ctx, method, path, q, body)
 }
 
-// exists calls a libpod .../exists endpoint.
-func (c *Client) exists(ctx context.Context, path string) (bool, error) {
-	err := c.do(ctx, http.MethodGet, path, nil, nil, nil)
-	switch {
-	case err == nil:
-		return true, nil
-	case isStatus(err, http.StatusNotFound):
-		return false, nil
-	default:
-		return false, err
-	}
-}
+func (c *Client) exists(ctx context.Context, path string) (bool, error) { return c.Exists(ctx, path) }
 
 // labelFilters encodes libpod list filters for label key=value pairs.
-func labelFilters(labels ...string) url.Values {
-	b, _ := json.Marshal(map[string][]string{"label": labels})
-	return url.Values{"filters": {string(b)}}
-}
+func labelFilters(labels ...string) url.Values { return engineapi.LabelFilters(labels...) }

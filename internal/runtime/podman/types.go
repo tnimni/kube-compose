@@ -199,22 +199,6 @@ type volumeInspect struct {
 	Labels map[string]string `json:"Labels"`
 }
 
-type execCreateRequest struct {
-	AttachStdin  bool     `json:"AttachStdin"`
-	AttachStdout bool     `json:"AttachStdout"`
-	AttachStderr bool     `json:"AttachStderr"`
-	Tty          bool     `json:"Tty"`
-	Cmd          []string `json:"Cmd"`
-	Env          []string `json:"Env,omitempty"`
-	User         string   `json:"User,omitempty"`
-	WorkingDir   string   `json:"WorkingDir,omitempty"`
-}
-
-type execInspect struct {
-	Running  bool `json:"Running"`
-	ExitCode int  `json:"ExitCode"`
-}
-
 type infoResponse struct {
 	Host struct {
 		CgroupsVersion    string   `json:"cgroupVersion"`

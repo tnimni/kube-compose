@@ -18,6 +18,7 @@ import (
 	"github.com/kube-compose/kube-compose/internal/k8s"
 	"github.com/kube-compose/kube-compose/internal/materializer"
 	"github.com/kube-compose/kube-compose/internal/reconcile"
+	"github.com/kube-compose/kube-compose/internal/runtime/docker"
 	"github.com/kube-compose/kube-compose/internal/runtime/podman"
 	"github.com/kube-compose/kube-compose/internal/state"
 	"github.com/kube-compose/kube-compose/internal/version"
@@ -31,15 +32,18 @@ type runtimeFlags struct {
 	allowDiskSecrets bool
 	secretDir        string
 	timeout          time.Duration
+	lockTimeout      time.Duration
 }
 
 func (f *runtimeFlags) register(fs *pflag.FlagSet) {
-	fs.StringVar(&f.runtime, "runtime", envOr("KUBE_COMPOSE_RUNTIME", "podman"), "container runtime: podman")
-	fs.StringVar(&f.socket, "socket", "", "runtime API socket (default: auto-detect, honoring CONTAINER_HOST)")
+	fs.StringVar(&f.runtime, "runtime", envOr("KUBE_COMPOSE_RUNTIME", "podman"), "container runtime: podman or docker (env KUBE_COMPOSE_RUNTIME)")
+	fs.StringVar(&f.socket, "socket", "", "runtime API socket (default: auto-detect, honoring CONTAINER_HOST for podman and DOCKER_HOST for docker)")
 	fs.StringVar(&f.ctrlImage, "ctrl-image", envOr("KUBE_COMPOSE_CTRL_IMAGE", defaultCtrlImage()), "kc-ctrl image")
 	fs.BoolVar(&f.allowDiskSecrets, "allow-disk-secrets", false, "allow Secret volumes on a non-tmpfs filesystem")
 	fs.StringVar(&f.secretDir, "secret-dir", "", "directory for Secret volumes (default: tmpfs under $XDG_RUNTIME_DIR)")
 	fs.DurationVar(&f.timeout, "timeout", 5*time.Minute, "timeout for each readiness wait")
+	fs.DurationVar(&f.lockTimeout, "lock-timeout", 0,
+		"wait this long for another kube-compose command holding the release lock (0 = fail at once)")
 }
 
 func envOr(k, def string) string {
@@ -123,11 +127,19 @@ func (f *deployFlags) ingressPorts() (int32, int32) {
 }
 
 // openDriver connects to the selected runtime.
-func (f *runtimeFlags) openDriver() (*podman.Driver, error) {
-	if f.runtime != "podman" {
-		return nil, fmt.Errorf("--runtime %q is not supported yet (available: podman)", f.runtime)
+func (f *runtimeFlags) openDriver() (reconcile.Runtime, error) {
+	return openRuntime(f.runtime, f.socket)
+}
+
+// openRuntime returns the driver for a runtime name.
+func openRuntime(name, socket string) (reconcile.Runtime, error) {
+	switch name {
+	case "podman":
+		return podman.New(podman.Options{Socket: socket, Logger: slog.Default()})
+	case "docker":
+		return docker.New(docker.Options{Socket: socket, Logger: slog.Default()})
 	}
-	return podman.New(podman.Options{Socket: f.socket, Logger: slog.Default()})
+	return nil, fmt.Errorf("--runtime %q: want podman or docker", name)
 }
 
 // statePath is the release state database location.
@@ -170,7 +182,8 @@ func newDeployer(rf *runtimeFlags, df *deployFlags, out io.Writer) (*reconcile.D
 	}
 	opts := reconcile.Options{
 		Runtime: drv, Store: store, Materializer: m, CtrlImage: rf.ctrlImage,
-		CtrlConfigRoot: filepath.Join(data, "ctrl"), Timeout: rf.timeout, Logger: slog.Default(), Out: out,
+		CtrlConfigRoot: filepath.Join(data, "ctrl"), Timeout: rf.timeout, LockTimeout: rf.lockTimeout,
+		Logger: slog.Default(), Out: out,
 	}
 	if df != nil {
 		opts.IngressHTTPPort, opts.IngressHTTPSPort = df.ingressPorts()

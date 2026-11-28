@@ -54,6 +54,10 @@ type Revision struct {
 	// Target is where the revision was deployed: "" (the runtime API,
 	// `up`) or TargetSystemd (`deploy --target systemd`).
 	Target string `json:"target,omitempty"`
+	// Runtime is the container runtime that ran an `up` revision
+	// ("podman" or "docker"; empty in revisions recorded before Docker
+	// support, which were all Podman).
+	Runtime string `json:"runtime,omitempty"`
 	// TargetConfig holds target-specific settings (e.g. the Quadlet
 	// compiler configuration), owned by that target.
 	TargetConfig json.RawMessage `json:"targetConfig,omitempty"`

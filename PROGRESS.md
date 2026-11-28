@@ -4,7 +4,7 @@ Read this first. Gate rules are in [AGENTS.md](AGENTS.md#phase-gate-rules); full
 
 Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phase is `DONE`.
 
-**Current phase:** 7 (`PENDING`)
+**Current phase:** — (all phases `DONE`)
 
 ## Checklist
 
@@ -79,11 +79,17 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
     `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`, as root); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
   - Last commit: `d6d16a2`
 
-- [ ] **Phase 7: Docker driver parity and production hardening**
-  - Status: `PENDING`
+- [x] **Phase 7: Docker driver parity and production hardening**
+  - Status: `DONE`
   - Gate: `make test-e2e RUNTIME=podman && make test-e2e RUNTIME=docker` †
   - Also verify: all 5 fixtures pass on both runtimes.
-  - Last commit: —
+  - Gate result (2026-11-28, macOS arm64, go1.27.4; rootless Podman 6.2.1 in Podman Machine `kc-e2e`; Docker Desktop 29.5.2 (rootful, cgroup v2, containerd image store)): the full gate exited 0 twice in a row, the second run on the final code. Both runtimes pass the same 9 tests (Podman 351s, Docker 143s):
+    - The 5 fixtures: `TestMinimalWeb`, `TestInitAndSidecar`, `TestStatefulHeadless`, `TestIngressProbesRollout` (ingress-probes, 0 5xx at 10 req/s during the rolling upgrade) and `TestBadRolloutAtomic` (bad-rollout, `--atomic` back to revision 1). Also `TestSecondaryIPMode` and `TestRefusesUnownedNetwork`. All of them assert the five ownership labels on every pod, container, network and volume, and that `down --volumes` leaves nothing behind. On Docker the container check covers the pause container plus every container sharing its network namespace.
+    - New `TestLivenessRestart`: deleting the liveness endpoint restarts the container and keeps its Pod, on Podman through `HealthOnFailure=restart` and on Docker through the healthcheck wrapper.
+    - New `TestInterruptAndLockContention`: while an upgrade waits on a never-ready surge Pod, `down` fails at once with the lock holder and the `--lock-timeout` hint. SIGINT then exits 130, removes the surge Pod, keeps the serving Pods, records the revision as failed ("interrupted") and releases the lock, so the next `up` succeeds.
+
+    `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`, as root); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0; `kube-compose doctor` runs against both runtimes.
+  - Last commit: see the `feat(phase-7)` commit; its SHA is recorded by the follow-up `chore` commit.
 
 † PLAN.md states these gates in prose only. The command was derived here, and the Makefile and tests must make it cover the full assertion (including the `RUNTIME` variable in Phase 7).
 
@@ -145,3 +151,32 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
 - Phase 6: `deploy <chart> --target systemd` writes to `/etc/containers/systemd` (root) or `$XDG_CONFIG_HOME/containers/systemd`, then runs `systemctl [--user] daemon-reload`. `--output-dir` only writes, unless `--daemon-reload` is given. `--start` starts every Pod (kc-ctrl first) and restarts those whose units changed, and Pods whose units were removed are stopped. Subnet and VIP mode are reused from the previous revision, and VIPs come from the state DB, so IPs stay stable. With a reachable Podman API, host detection uses it; otherwise it reads `/proc` and `/sys`. Privileged Ingress ports are checked up front with the sysctl hint. `deploy --target systemd --uninstall <rel>` stops apps, then kc-ctrl, network and volumes, removes the owned units, runs daemon-reload and reset-failed, removes the materialized and ctrl files, and removes owned emptyDir volumes and the network through the API (PVCs only with `--volumes`). `up`, `rollback` and `down` refuse systemd releases (`reconcile.ErrSystemdRelease`), and `deploy` refuses releases deployed with `up`.
 - Phase 6: `KUBE_COMPOSE_DATA_DIR` relocates the data directory and state DB for every command (the CLI test uses it so it never writes `/var/lib` as root).
 - Phase 6 follow-ups: (1) Helm hooks and Jobs are not compiled into units; `deploy` prints them as skipped. Hooks would need run-once semantics across reboots. (2) CronJobs are still unscheduled (kc-ctrl). (3) The init and kc-ctrl container units carry no `--dev-mount` (a dev-only flag).
+- Phase 7: `internal/runtime/engineapi` holds the HTTP-over-Unix-socket client shared by both drivers: JSON requests, streams, log/exec demux and hijacked exec. The Podman driver now uses it; its behavior is unchanged, including exec session removal.
+- Phase 7: `internal/runtime/docker` uses Engine API `/v1.45` (Docker 26+, needed for volume subpath mounts). `DetectCapabilities` reads the unversioned `/version` and fails clearly on older engines. Socket order: `$DOCKER_HOST` (`unix://` only), `~/.docker/run/docker.sock` (Desktop), `$XDG_RUNTIME_DIR/docker.sock`, `/run/user/$UID/docker.sock`, `/var/run/docker.sock`.
+  - Pod model: a Pod is a `registry.k8s.io/pause:3.10` container, and the pause container's ID is the Pod ID. Its name is the runtime Pod name, and it carries the Pod labels plus `io.kube-compose.infra=true`. It owns the hostname, DNS servers/search/`ndots:5`, published ports, sysctls, the static IP and `IpcMode: shareable`, with read-only rootfs, `CAP_DROP=ALL` and no-new-privileges. Init, app and one-shot containers join it with `NetworkMode`/`IpcMode` `container:<pause ID>` and carry `io.kube-compose.pod-id`. `StartPod`, init ordering, `InitError`, `RunOneShot` and the ownership checks mirror Podman. Containers are removed with `v=true`, so anonymous image-VOLUME volumes, which Docker creates without labels, never outlive them.
+  - Pod states map to Podman's: Created, Running, Degraded and Exited.
+  - Restart policies: `unless-stopped` for Always (so `StopPod` survives a daemon restart), `on-failure` and `no`.
+  - Bind mounts use `Binds` so `:z`/`:Z` work. Volumes use `Mounts` with `VolumeOptions.Subpath`. A Localhost seccomp profile is read and sent inline, because the API takes JSON, not a path. `UserNS` (keep-id) is ignored with a warning: Docker has no per-container user namespace mode.
+- Phase 7: Docker networks have no static routes, so Docker always runs in secondary-IP mode (`SupportsNetavarkRoutes=false`). Docker's `IPRange` is a CIDR, and an aux address would block kc-ctrl's static `.2` (tested). The lease range `.3-.127` therefore becomes its largest aligned block, `.64/26`. Static IPs outside it (kc-ctrl `.2`, Service IPs `.128/25`) stay assignable, as tested on Docker Desktop. Limit: 64 Pods per release on Docker. Pods resolve through Docker's embedded DNS (127.0.0.11), which forwards cluster names to kc-ctrl.
+- Phase 7: Docker healthchecks only report status, so for `OnFailure=restart` the check does the restart itself. One Docker check runs the probe up to `failureThreshold` times, `periodSeconds` apart, each attempt bounded by `timeout`. When all attempts fail and the container is past the start period (PID 1 uptime from `/proc`), it sends SIGTERM to PID 1. That PID 1 is Docker's init (`HostConfig.Init`): a plain app as PID 1 would ignore the signal. The restart policy then restarts the container, and Docker sees `Retries=1`. The wrapper is `/bin/sh`, so images without a shell are reported unhealthy but never restarted. kc-ctrl's scratch image has no shell: its `-healthcheck` takes `-liveness-retries/-interval/-timeout/-start-period`, which the driver appends to exec-form `kc-ctrl -healthcheck` tests.
+- Phase 7: hardening.
+  - Signals: the first SIGINT/SIGTERM cancels the command. `up` removes surge Pods that never got traffic, publishes a config without them, marks the revision failed with `interrupted` and releases the lock. With `--atomic` it rolls back as before. A second signal exits at once. The exit code is 128+signal (130 for SIGINT).
+  - Locks: `--lock-timeout` on `up`/`down`/`rollback` waits for a contended release lock and reports the holder once. The default (0) fails at once and names the flag. A lease lost during `up` fails the release.
+  - Runtime check: revisions record `Runtime` ("" in older revisions means podman). `up`, `down` and `rollback` on another runtime fail with `reconcile.ErrRuntimeMismatch` until the release is uninstalled.
+- Phase 7: `kube-compose doctor [--runtime podman|docker] [-o json]` checks:
+  - the runtime socket and API (fails with the start command)
+  - cgroup v2 and delegated cpu/memory controllers (with the systemd `Delegate=` fix)
+  - pasta (rootless Podman)
+  - the Service IP mode
+  - `ip_unprivileged_port_start` (with the sysctl and `--ingress-http-port` hints; unknown on VM engines)
+  - SELinux
+  - tmpfs under the Secret root (never creates directories)
+  - Docker Desktop file sharing
+  - the kc-ctrl image (fails when a `localhost/` image is missing, naming `make build-ctrl-image CONTAINER_ENGINE=<rt>`)
+
+  It exits 1 when a check fails.
+- Phase 7: `make test-e2e` rejects any `RUNTIME` other than podman or docker, and `E2E_RUN` narrows a run while iterating (gates run everything). `test/e2e/podman_test.go` became the runtime-neutral `suite_test.go`.
+- Phase 7 follow-ups:
+  1. On Docker a stopped container releases its dynamic IP, so a Pod restarted outside kube-compose (daemon restart, `docker restart`) may come back with a new IP and stale kc-ctrl endpoints until the next `up`.
+  2. kc-ctrl on Docker drops the 127.0.0.11 upstream as loopback, so external names do not resolve through kc-ctrl there. Docker's embedded DNS in app Pods still resolves them. Allowing 127.0.0.11 inside kc-ctrl's own namespace is safe and should be the fix.
+  3. Earlier follow-ups (delete hooks, CronJobs, hooks under systemd) are still open.

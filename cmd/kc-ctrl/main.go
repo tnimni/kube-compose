@@ -52,6 +52,13 @@ func run(args []string, stdout, stderr io.Writer) error {
 	logLevel := fset.String("log-level", "info", "log level: debug, info, warn, error")
 	showVersion := fset.Bool("version", false, "print version and exit")
 	healthcheck := fset.Bool("healthcheck", false, "probe the local admin /healthz endpoint and exit (for runtime healthchecks)")
+	live := liveness{check: func(t time.Duration) error { return checkHealth(opts.AdminAddr, t) },
+		uptime: containerUptime, kill: killPID1, sleep: time.Sleep, log: stderr}
+	fset.IntVar(&live.retries, "liveness-retries", 0,
+		"with -healthcheck: probe this many times and SIGTERM PID 1 when all fail (runtimes without restart-on-unhealthy)")
+	fset.DurationVar(&live.interval, "liveness-interval", 10*time.Second, "with -liveness-retries: delay between attempts")
+	fset.DurationVar(&live.timeout, "liveness-timeout", 3*time.Second, "with -liveness-retries: timeout of one attempt")
+	fset.DurationVar(&live.startPeriod, "liveness-start-period", 0, "with -liveness-retries: never restart before this container uptime")
 	printStatus := fset.Bool("status", false, "print the local admin /status JSON and exit")
 	watch := fset.Duration("watch", 0, "with -status: print one compact /status JSON line per interval until stdin closes")
 	watchFor := fset.Duration("watch-for", 5*time.Minute, "with -status -watch: exit after this long even if stdin stays open")
@@ -75,8 +82,11 @@ func run(args []string, stdout, stderr io.Writer) error {
 		_, err := fmt.Fprintln(stdout, "kc-ctrl", version.String())
 		return err
 	}
+	if *healthcheck && live.retries > 0 {
+		return live.run()
+	}
 	if *healthcheck {
-		return checkHealth(opts.AdminAddr)
+		return checkHealth(opts.AdminAddr, 3*time.Second)
 	}
 
 	var level slog.Level
@@ -96,9 +106,9 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 // checkHealth GETs /healthz on the admin address. It exists because the
 // scratch image has no curl or wget for runtime healthchecks.
-func checkHealth(addr string) error {
+func checkHealth(addr string, timeout time.Duration) error {
 	var body strings.Builder
-	err := fetchAdmin(addr, "/healthz", &body)
+	err := fetchAdminTimeout(addr, "/healthz", &body, timeout)
 	if errors.Is(err, errHTTPStatus) {
 		return errors.New("unhealthy: " + strings.TrimSpace(body.String()))
 	}
@@ -111,6 +121,10 @@ var errHTTPStatus = errors.New("unexpected HTTP status")
 // out. kube-compose runs `kc-ctrl -status` through the runtime's exec API
 // to read /status without publishing the admin port.
 func fetchAdmin(addr, path string, out io.Writer) error {
+	return fetchAdminTimeout(addr, path, out, 3*time.Second)
+}
+
+func fetchAdminTimeout(addr, path string, out io.Writer, timeout time.Duration) error {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return err
@@ -118,7 +132,7 @@ func fetchAdmin(addr, path string, out io.Writer) error {
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "127.0.0.1"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, port)+path, http.NoBody)
 	if err != nil {

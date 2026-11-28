@@ -69,14 +69,19 @@ test-race:
 test-quadlet:
 	KC_REQUIRE_QUADLET=1 CGO_ENABLED=1 $(GO) test -race -count=1 -v ./internal/runtime/quadlet/...
 
-# Real-runtime suites. The kc-ctrl image is built into the selected
-# runtime's own image store first (Podman Machine on macOS).
+# Real-runtime suites: RUNTIME=podman (rootless Podman, default) or
+# RUNTIME=docker. The kc-ctrl image is built into the selected runtime's
+# own image store first (Podman Machine or Docker Desktop on macOS).
+# E2E_RUN narrows the run to matching tests (go test -run) while
+# iterating; the phase gates run the full suite.
 E2E_TIMEOUT ?= 30m
+E2E_RUN     ?=
 test-e2e: build
+	@case "$(RUNTIME)" in podman|docker) ;; *) echo "error: RUNTIME must be podman or docker" >&2; exit 1;; esac
 	$(MAKE) build-ctrl-image CONTAINER_ENGINE=$(RUNTIME)
 	KUBE_COMPOSE_BIN=$(abspath $(BIN_DIR))/kube-compose KUBE_COMPOSE_RUNTIME=$(RUNTIME) \
 		KUBE_COMPOSE_CTRL_IMAGE=$(CTRL_IMAGE) \
-		$(GO) test -tags e2e -count=1 -timeout $(E2E_TIMEOUT) -v ./test/e2e/...
+		$(GO) test -tags e2e -count=1 -timeout $(E2E_TIMEOUT) $(if $(E2E_RUN),-run '$(E2E_RUN)') -v ./test/e2e/...
 
 tidy:
 	$(GO) mod tidy

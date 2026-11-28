@@ -136,12 +136,15 @@ func servingPods(path string) (map[string]bool, bool) {
 // and waiting for every Pod to be Ready. to <= 0 selects the revision
 // before the currently deployed one.
 func (d *Deployer) Rollback(ctx context.Context, release string, to int) (*Result, error) {
-	lock, err := d.opts.Store.TryLock(release, state.LockOptions{Owner: "kube-compose rollback"})
+	lock, err := d.lock(ctx, release, "kube-compose rollback")
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = lock.Unlock() }()
 	if err := CheckRuntimeTarget(d.opts.Store, release); err != nil {
+		return nil, err
+	}
+	if err := d.checkRuntime(release); err != nil {
 		return nil, err
 	}
 	if to <= 0 {
@@ -190,7 +193,7 @@ func (d *Deployer) rollbackLocked(ctx context.Context, release string, to int) (
 		Release: release, Namespace: target.Namespace, Status: state.StatusPendingRollback,
 		Chart: target.Chart, ChartVersion: target.ChartVersion, AppVersion: target.AppVersion,
 		Values: target.Values, Manifest: target.Manifest, Hooks: target.Hooks, Rendered: target.Rendered,
-		SpecHashes: target.SpecHashes, Description: desc,
+		SpecHashes: target.SpecHashes, Description: desc, Runtime: d.opts.Runtime.Name(),
 	})
 	if err != nil {
 		return nil, err

@@ -858,3 +858,8 @@ func (d *Driver) UsedSubnets(ctx context.Context) ([]netip.Prefix, error) {
 	}
 	return out, nil
 }
+
+// ImagePresent reports whether ref is in the local image store.
+func (d *Driver) ImagePresent(ctx context.Context, ref string) (bool, error) {
+	return d.c.exists(ctx, "/images/"+url.PathEscape(ref)+"/exists")
+}

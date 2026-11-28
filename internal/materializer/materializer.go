@@ -239,3 +239,7 @@ func (m *Materializer) remove(ref VolumeRef, depth int) error {
 	}
 	return nil
 }
+
+// FSType returns the filesystem type of path and whether it is RAM-backed
+// (tmpfs or ramfs), as the Secret root check sees it.
+func FSType(path string) (name string, ram bool, err error) { return fsType(path) }

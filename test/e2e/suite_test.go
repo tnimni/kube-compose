@@ -25,49 +25,81 @@ import (
 
 	"github.com/kube-compose/kube-compose/internal/reconcile"
 	"github.com/kube-compose/kube-compose/internal/runtime"
+	"github.com/kube-compose/kube-compose/internal/runtime/docker"
 	"github.com/kube-compose/kube-compose/internal/runtime/podman"
 )
 
+// suiteRuntime is what the harness needs from either driver.
+type suiteRuntime interface {
+	reconcile.Runtime
+	ListNetworks(ctx context.Context, release string) ([]runtime.NetworkInfo, error)
+}
+
 // harness runs the kube-compose binary against a real runtime with an
-// isolated state/data directory.
+// isolated state/data directory. KUBE_COMPOSE_RUNTIME selects podman
+// (default) or docker; the binary under test inherits it.
 type harness struct {
 	t       *testing.T
 	bin     string
 	dataDir string
-	drv     *podman.Driver
+	runtime string
+	socket  string
+	prefix  string // raw API path prefix
+	drv     suiteRuntime
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	if rt := os.Getenv("KUBE_COMPOSE_RUNTIME"); rt != "" && rt != "podman" {
-		t.Fatalf("KUBE_COMPOSE_RUNTIME=%s: only the podman suite exists so far", rt)
+	rt := os.Getenv("KUBE_COMPOSE_RUNTIME")
+	if rt == "" {
+		rt = "podman"
 	}
 	bin := os.Getenv("KUBE_COMPOSE_BIN")
 	if bin == "" {
 		t.Fatal("KUBE_COMPOSE_BIN is not set; run `make test-e2e`")
 	}
-	drv, err := podman.New(podman.Options{Logger: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))})
-	if err != nil {
-		t.Fatalf("podman driver: %v", err)
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	h := &harness{t: t, bin: bin, runtime: rt}
+	switch rt {
+	case "podman":
+		drv, err := podman.New(podman.Options{Logger: logger})
+		if err != nil {
+			t.Fatalf("podman driver: %v", err)
+		}
+		h.drv, h.socket, h.prefix = drv, drv.Client().Socket(), podman.APIPrefix
+	case "docker":
+		drv, err := docker.New(docker.Options{Logger: logger})
+		if err != nil {
+			t.Fatalf("docker driver: %v", err)
+		}
+		h.drv, h.socket, h.prefix = drv, drv.Client().Socket(), docker.APIPrefix
+	default:
+		t.Fatalf("KUBE_COMPOSE_RUNTIME=%s: want podman or docker", rt)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	caps, err := drv.DetectCapabilities(ctx)
+	caps, err := h.drv.DetectCapabilities(ctx)
 	if err != nil {
-		t.Fatalf("podman is not reachable: %v", err)
+		t.Fatalf("%s is not reachable: %v", rt, err)
 	}
-	if !caps.Rootless {
+	if rt == "podman" && !caps.Rootless {
 		t.Fatalf("the Podman E2E suite must run against rootless Podman (got rootful %s)", caps.Version)
 	}
-	t.Logf("podman %s rootless=%v cgroupv2=%v netavarkRoutes=%v selinux=%v socket=%s",
-		caps.Version, caps.Rootless, caps.CgroupV2, caps.SupportsNetavarkRoutes, caps.SELinuxEnforcing, drv.Client().Socket())
-	// t.TempDir lives under $TMPDIR, which Podman Machine shares with the
-	// VM on macOS, so materialized volumes can be bind-mounted.
-	return &harness{t: t, bin: bin, dataDir: t.TempDir(), drv: drv}
+	t.Logf("%s %s rootless=%v cgroupv2=%v netavarkRoutes=%v selinux=%v socket=%s",
+		rt, caps.Version, caps.Rootless, caps.CgroupV2, caps.SupportsNetavarkRoutes, caps.SELinuxEnforcing, h.socket)
+	// t.TempDir lives under $TMPDIR, which Podman Machine and Docker
+	// Desktop share with their VM on macOS, so materialized volumes can
+	// be bind-mounted.
+	h.dataDir = t.TempDir()
+	return h
 }
 
 func (h *harness) env() []string {
-	return append(os.Environ(), "XDG_DATA_HOME="+h.dataDir, "CONTAINER_HOST=unix://"+h.drv.Client().Socket())
+	env := append(os.Environ(), "XDG_DATA_HOME="+h.dataDir, "KUBE_COMPOSE_RUNTIME="+h.runtime)
+	if h.runtime == "docker" {
+		return append(env, "DOCKER_HOST=unix://"+h.socket)
+	}
+	return append(env, "CONTAINER_HOST=unix://"+h.socket)
 }
 
 func (h *harness) run(args ...string) (string, error) {
@@ -156,10 +188,17 @@ func (h *harness) assertOwnership(release string) {
 	for _, p := range pods {
 		check("pod "+p.Name, p.Labels)
 	}
+	// Every container of the release's pods: Podman lists the pod; in
+	// Docker a pod is its pause container plus the containers sharing its
+	// network namespace.
 	var list []struct {
-		Names  []string          `json:"Names"`
-		Labels map[string]string `json:"Labels"`
-		Pod    string            `json:"Pod"`
+		ID         string            `json:"Id"`
+		Names      []string          `json:"Names"`
+		Labels     map[string]string `json:"Labels"`
+		Pod        string            `json:"Pod"`
+		HostConfig struct {
+			NetworkMode string `json:"NetworkMode"`
+		} `json:"HostConfig"`
 	}
 	h.api(http.MethodGet, "/containers/json?all=true", nil, &list)
 	podIDs := map[string]bool{}
@@ -168,7 +207,11 @@ func (h *harness) assertOwnership(release string) {
 	}
 	n := 0
 	for _, c := range list {
-		if podIDs[c.Pod] && c.Labels[runtime.LabelRelease] == release {
+		inPod := podIDs[c.Pod]
+		if h.runtime == "docker" {
+			inPod = podIDs[c.ID] || podIDs[strings.TrimPrefix(c.HostConfig.NetworkMode, "container:")]
+		}
+		if inPod {
 			check("container "+strings.Join(c.Names, ","), c.Labels)
 			n++
 		}
@@ -194,13 +237,13 @@ func (h *harness) assertOwnership(release string) {
 	}
 }
 
-// api performs a raw libpod request (for assertions and fixtures only)
-// and returns the HTTP status.
+// api performs a raw engine API request (for assertions and fixtures
+// only) and returns the HTTP status.
 func (h *harness) api(method, path string, body, out any) int {
 	h.t.Helper()
 	c := http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
-		return d.DialContext(ctx, "unix", h.drv.Client().Socket())
+		return d.DialContext(ctx, "unix", h.socket)
 	}}}
 	var rd io.Reader = http.NoBody
 	if body != nil {
@@ -209,7 +252,7 @@ func (h *harness) api(method, path string, body, out any) int {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, "http://d"+podman.APIPrefix+path, rd)
+	req, err := http.NewRequestWithContext(ctx, method, "http://d"+h.prefix+path, rd)
 	if err != nil {
 		h.t.Fatal(err)
 	}

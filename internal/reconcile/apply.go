@@ -70,7 +70,10 @@ type Options struct {
 	DrainDelay time.Duration
 	// PollInterval is how often kc-ctrl /status is polled.
 	PollInterval time.Duration
-	Logger       *slog.Logger
+	// LockTimeout is how long a command waits for the release lock held
+	// by another kube-compose process; 0 fails at once.
+	LockTimeout time.Duration
+	Logger      *slog.Logger
 	// Out receives human-readable progress.
 	Out io.Writer
 }
@@ -185,7 +188,7 @@ type session struct {
 // the old Pods are drained and stopped.
 func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 	rel := in.Release
-	lock, err := d.opts.Store.TryLock(rel.Name, state.LockOptions{Owner: "kube-compose up"})
+	lock, err := d.lock(ctx, rel.Name, "kube-compose up")
 	if err != nil {
 		return nil, err
 	}
@@ -193,16 +196,24 @@ func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 	if err := CheckRuntimeTarget(d.opts.Store, rel.Name); err != nil {
 		return nil, err
 	}
+	if err := d.checkRuntime(rel.Name); err != nil {
+		return nil, err
+	}
 	if in.Atomic {
 		in.Wait = true
 	}
 
 	prev, prevErr := d.opts.Store.DeployedRevision(rel.Name)
-	rev, err := d.opts.Store.CreateRevision(NewRevision(in))
+	newRev := NewRevision(in)
+	newRev.Runtime = d.opts.Runtime.Name()
+	rev, err := d.opts.Store.CreateRevision(newRev)
 	if err != nil {
 		return nil, err
 	}
 	res, err := d.up(ctx, in)
+	if err == nil {
+		err = lock.Lost()
+	}
 	if err == nil {
 		res.Revision = rev.Number
 		desc := "Install complete"
@@ -217,6 +228,9 @@ func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 	verb := "Install"
 	if in.Upgrade {
 		verb = "Upgrade"
+	}
+	if ctx.Err() != nil {
+		err = fmt.Errorf("%w: %w", ErrInterrupted, err)
 	}
 	_ = d.opts.Store.SetStatus(rel.Name, rev.Number, state.StatusFailed, fmt.Sprintf("%s failed: %v", verb, err))
 	if !in.Atomic {
@@ -242,6 +256,56 @@ func (d *Deployer) Up(ctx context.Context, in *Input) (*Result, error) {
 	}
 	_ = d.opts.Store.SetStatus(rel.Name, rev.Number, state.StatusFailed, fmt.Sprintf("Install failed and was uninstalled: %v", err))
 	return nil, fmt.Errorf("%w (uninstalled): %w", ErrRolledBack, err)
+}
+
+// ErrInterrupted is wrapped by Up when its context was cancelled (SIGINT
+// or SIGTERM) before the release finished.
+var ErrInterrupted = errors.New("interrupted")
+
+// lock takes the release lock. With Options.LockTimeout it waits for a
+// concurrent kube-compose command to finish, reporting the holder once.
+func (d *Deployer) lock(ctx context.Context, release, owner string) (*state.Lock, error) {
+	opts := state.LockOptions{Owner: owner}
+	l, err := d.opts.Store.TryLock(release, opts)
+	var le *state.LockedError
+	if err == nil || !errors.As(err, &le) {
+		return l, err
+	}
+	if d.opts.LockTimeout <= 0 {
+		return nil, fmt.Errorf("%w\nhint: pass --lock-timeout <duration> to wait for it", err)
+	}
+	d.progress("release %s is locked by %q (pid %d on %s); waiting up to %s",
+		release, le.Holder.Owner, le.Holder.PID, le.Holder.Hostname, d.opts.LockTimeout)
+	wctx, cancel := context.WithTimeout(ctx, d.opts.LockTimeout)
+	defer cancel()
+	l, err = d.opts.Store.Lock(wctx, release, opts)
+	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) && errors.As(err, &le) {
+		return nil, fmt.Errorf("timed out after %s waiting for the release lock: %w", d.opts.LockTimeout, le)
+	}
+	return l, err
+}
+
+// ErrRuntimeMismatch is returned when a command targets a release that
+// another container runtime runs.
+var ErrRuntimeMismatch = errors.New("release runs on another container runtime")
+
+// checkRuntime fails when the latest live revision of release was
+// applied by a different runtime: its Pods, network and volumes live
+// there, and this runtime would start a second copy.
+func (d *Deployer) checkRuntime(release string) error {
+	rev, err := d.opts.Store.LatestRevision(release)
+	if err != nil || rev.Target != "" || rev.Status == state.StatusUninstalled {
+		return nil //nolint:nilerr // no live revision on a runtime API
+	}
+	have := rev.Runtime
+	if have == "" {
+		have = "podman" // revisions recorded before Docker support
+	}
+	if want := d.opts.Runtime.Name(); have != want {
+		return fmt.Errorf("%w: %s (revision %d) runs on %s, not %s; pass --runtime %s, or `kube-compose down %s --runtime %s` first",
+			ErrRuntimeMismatch, release, rev.Number, have, want, have, release, have)
+	}
+	return nil
 }
 
 // ErrSystemdRelease is returned when a runtime-API command targets a
@@ -306,7 +370,7 @@ func (d *Deployer) recordDeployed(release string, n int, res *Result, desc strin
 	return d.opts.Store.SetStatus(release, n, state.StatusDeployed, desc)
 }
 
-func (d *Deployer) up(ctx context.Context, in *Input) (*Result, error) {
+func (d *Deployer) up(ctx context.Context, in *Input) (_ *Result, retErr error) {
 	rel := in.Release
 	rt := d.opts.Runtime
 	caps, err := rt.DetectCapabilities(ctx)
@@ -318,6 +382,11 @@ func (d *Deployer) up(ctx context.Context, in *Input) (*Result, error) {
 		removed: map[string]bool{}, known: map[string]*PodInstance{}, ctx: ctx,
 	}
 	defer s.stopWatch()
+	defer func() {
+		if retErr != nil && ctx.Err() != nil {
+			s.cleanupInterrupted()
+		}
+	}()
 	existing, err := rt.ListPods(ctx, rel.Name)
 	if err != nil {
 		return nil, err
@@ -394,6 +463,46 @@ func keys[V any](m map[string]V) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// cleanupInterrupted runs when Up's context was cancelled mid-rollout.
+// Surge Pods that never became Service endpoints are removed and kc-ctrl
+// gets a config without them, so the release keeps serving from the Pods
+// it served before. Pods already receiving traffic are kept; the next
+// `up` reconciles them.
+func (s *session) cleanupInterrupted() {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), time.Minute)
+	defer cancel()
+	s.mu.Lock()
+	var pending []RunningPod
+	for _, p := range s.pods {
+		if p.Pending {
+			pending = append(pending, p)
+		}
+	}
+	s.mu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
+	sort.Slice(pending, func(i, j int) bool { return pending[i].Instance.PodName < pending[j].Instance.PodName })
+	s.d.progress("interrupted: removing %d surge pod(s) that never received traffic", len(pending))
+	for _, p := range pending {
+		st, err := s.d.opts.Runtime.InspectPod(ctx, p.ID)
+		if errors.Is(err, runtime.ErrNotFound) {
+			continue
+		} else if err != nil {
+			s.d.log.Warn("inspect surge pod", "pod", p.Instance.PodName, "err", err)
+			continue
+		}
+		if err := s.destroy(ctx, st, 0); err != nil {
+			s.d.log.Warn("remove surge pod", "pod", p.Instance.PodName, "err", err)
+		}
+	}
+	if s.cfgDir != "" && s.layout != nil {
+		if err := s.writeConfig(); err != nil {
+			s.d.log.Warn("restore kc-ctrl config", "err", err)
+		}
+	}
 }
 
 // ---- network & VIPs ----
@@ -694,6 +803,9 @@ func (s *session) pollCtrl(ctx context.Context, timeout time.Duration, what stri
 		}
 		select {
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return fmt.Errorf("stopped waiting for %s: %w", what, ctx.Err())
+			}
 			if last != nil {
 				return fmt.Errorf("timed out after %s waiting for %s: %w", timeout, what, last)
 			}
@@ -990,12 +1102,15 @@ type DownOptions struct {
 // Down stops and removes every runtime resource of a release, keeping
 // PVC volumes unless RemoveVolumes is set.
 func (d *Deployer) Down(ctx context.Context, release string, opts DownOptions) error {
-	lock, err := d.opts.Store.TryLock(release, state.LockOptions{Owner: "kube-compose down"})
+	lock, err := d.lock(ctx, release, "kube-compose down")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = lock.Unlock() }()
 	if err := CheckRuntimeTarget(d.opts.Store, release); err != nil {
+		return err
+	}
+	if err := d.checkRuntime(release); err != nil {
 		return err
 	}
 	if err := d.down(ctx, release, opts); err != nil {
