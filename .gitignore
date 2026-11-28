@@ -4,3 +4,17 @@ bin/
 *.out
 coverage.*
 dist/
+
+# Secrets and local overrides
+.env
+.env.*
+!.env.example
+values.local.yaml
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Personal tooling, kept out of the repository
+.claude/
+scripts/autopilot.sh

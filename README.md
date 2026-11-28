@@ -51,9 +51,9 @@ start the Podman Machine or Docker Desktop first.
 
 ### From a release
 
-Binaries are published for Linux and macOS on `amd64` and `arm64`. The
-repository is private, so download them with an authenticated
-[GitHub CLI](https://cli.github.com/) (or from the releases page in a browser):
+Binaries are published for Linux and macOS on `amd64` and `arm64`. Download them
+from the [releases page](https://github.com/tnimni/kube-compose/releases), or
+with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
 V=v0.0.1-beta
@@ -176,8 +176,27 @@ make build lint test-race
 make test-e2e RUNTIME=podman      # or docker
 ```
 
+### Releasing
+
+GitHub Actions lints, tests and builds every push to `master` and every pull
+request. Pushing a version tag also publishes a release with the archives:
+
+```bash
+git tag v0.0.2-beta
+git push origin v0.0.2-beta
+```
+
+If `kc-ctrl` changed, first raise `CTRL_VERSION` in the `Makefile` and
+`CtrlImage` in `internal/version`, then run `make push-ctrl-image`. The release
+fails if that image is not on Docker Hub. End-to-end tests do not run in GitHub
+Actions.
+
+### Documents
+
 - [PLAN.md](PLAN.md): specification
 - [AGENTS.md](AGENTS.md): rules every change follows
 - [PROGRESS.md](PROGRESS.md): development status
 
-No license has been chosen yet.
+## License
+
+[Apache License 2.0](LICENSE).
