@@ -77,7 +77,7 @@ Status values: `PENDING` | `IN_PROGRESS` | `DONE`. Tick a box only when its phas
     - `--uninstall` left no containers, networks, volumes or units.
 
     `CGO_ENABLED=1 go test -race ./...` ok on macOS and on linux/arm64 (`golang:1.27`, as root); `make lint` 0 issues (also `GOOS=linux` and `--build-tags e2e`); `make check-static` ok; `./bin/kube-compose --help` exit 0.
-  - Last commit: (set after commit)
+  - Last commit: `d6d16a2`
 
 - [ ] **Phase 7: Docker driver parity and production hardening**
   - Status: `PENDING`
