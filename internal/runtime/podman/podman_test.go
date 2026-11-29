@@ -36,6 +36,9 @@ type fakePodman struct {
 	created   []containerCreateRequest
 	podReqs   []podCreateRequest
 	seq       int
+	// staleBinds is how many container creates fail because the engine
+	// cannot see a bind source.
+	staleBinds int
 }
 
 type fakeCtr struct {
@@ -165,9 +168,34 @@ func (f *fakePodman) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(f.pods, pod.ID)
 		writeJSON(w, 200, map[string]any{})
+	case parts[0] == "pods" && len(parts) == 3 && parts[2] == "stop":
+		pod := f.findPod(parts[1])
+		if pod == nil {
+			notFound(w)
+			return
+		}
+		// Like Podman: with no other container running, it answers 304
+		// and leaves the infra container as it is.
+		stopped := false
+		for _, pc := range pod.Containers {
+			if c := f.ctrs[pc.ID]; c != nil && pc.ID != pod.InfraContainerID && c.state == "running" {
+				c.state, stopped = "exited", true
+			}
+		}
+		if !stopped {
+			w.WriteHeader(304)
+			return
+		}
+		f.ctrs[pod.InfraContainerID].state = "exited"
+		writeJSON(w, 200, map[string]any{})
 	case p == "/containers/create":
 		var req containerCreateRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if f.staleBinds > 0 && len(req.Mounts) > 0 {
+			f.staleBinds--
+			writeJSON(w, 500, map[string]any{"message": "statfs " + req.Mounts[0].Source + ": no such file or directory"})
+			return
+		}
 		f.created = append(f.created, req)
 		c := &fakeCtr{req: req, id: "c" + f.id(), state: "created"}
 		f.ctrs[c.id] = c
@@ -204,6 +232,9 @@ func (f *fakePodman) serve(w http.ResponseWriter, r *http.Request) {
 			} else {
 				c.state = "running"
 			}
+			w.WriteHeader(204)
+		case "stop":
+			c.state = "exited"
 			w.WriteHeader(204)
 		case "wait":
 			writeJSON(w, 200, c.exit)
@@ -520,11 +551,76 @@ func TestRunOneShot(t *testing.T) {
 	if err != nil || code != 4 {
 		t.Fatalf("code %d err %v", code, err)
 	}
-	if f.findCtr("r_default_job_migrate") != nil {
-		t.Error("one-shot container not removed")
-	}
 	if got := f.created[0]; got.RestartPolicy != "no" || runtime.ValidateLabels(got.Labels) != nil || got.Pod != "p1" {
 		t.Errorf("one-shot request %+v", got)
+	}
+}
+
+// A finished one-shot container stays in its Pod so `logs job/<name>`
+// works, and a later run replaces it.
+func TestRunOneShotKeepsLogs(t *testing.T) {
+	f, d := newFake(t)
+	ctx := context.Background()
+	st, err := d.CreatePod(ctx, runtime.PodSpec{Name: "r_default_job", Labels: owned()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exitCodes["r_default_job_migrate"] = 0
+	for range 2 {
+		if code, err := d.RunOneShot(ctx, st.ID, runtime.ContainerSpec{Name: "migrate", Image: "busybox"}); err != nil || code != 0 {
+			t.Fatalf("code %d err %v", code, err)
+		}
+	}
+	var out strings.Builder
+	if err := d.StreamLogs(ctx, st.ID, "", runtime.LogOpts{Tail: -1}, &out); err != nil || out.String() != "boom\n" {
+		t.Fatalf("logs of a finished one-shot container = %q, %v", out.String(), err)
+	}
+	if n := len(f.calls("DELETE /containers/")); n != 1 {
+		t.Errorf("want only the first run's container replaced, got %d removals", n)
+	}
+	// Stopping the finished pod stops its infra container too.
+	infra := f.ctrs[f.findPod(st.ID).InfraContainerID]
+	infra.state = "running"
+	if err := d.StopPod(ctx, st.ID, 0); err != nil || infra.state != "exited" {
+		t.Errorf("infra container after StopPod: %q, %v", infra.state, err)
+	}
+}
+
+// Podman Machine may report a recreated bind source as missing for a few
+// seconds. The create is retried while the source exists on this host.
+func TestCreateRetriesStaleBindSource(t *testing.T) {
+	src := t.TempDir()
+	missing := filepath.Join(src, "missing")
+	spec := func(source string) runtime.PodSpec {
+		return runtime.PodSpec{Name: "r_default_web-0", Labels: owned(), Containers: []runtime.ContainerSpec{{
+			Name: "web", Image: "busybox",
+			Mounts: []runtime.Mount{{Type: runtime.MountBind, Source: source, Destination: "/etc/web"}},
+		}}}
+	}
+	for _, tc := range []struct {
+		name         string
+		source       string
+		stale        int
+		wait         time.Duration
+		wantErr      bool
+		wantAttempts int
+	}{
+		{name: "visible after two attempts", source: src, stale: 2, wait: time.Minute, wantAttempts: 3},
+		{name: "missing on this host", source: missing, stale: 100, wait: time.Minute, wantErr: true, wantAttempts: 1},
+		{name: "never visible", source: src, stale: 100, wait: 0, wantErr: true, wantAttempts: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, d := newFake(t)
+			d.bindWait = tc.wait
+			f.staleBinds = tc.stale
+			_, err := d.CreatePod(context.Background(), spec(tc.source))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error %v", err, tc.wantErr)
+			}
+			if n := len(f.calls("POST /containers/create")); n != tc.wantAttempts {
+				t.Errorf("%d create attempts, want %d", n, tc.wantAttempts)
+			}
+		})
 	}
 }
 

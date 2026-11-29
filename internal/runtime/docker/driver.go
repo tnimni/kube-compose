@@ -798,9 +798,11 @@ func podState(pause containerState, cs []runtime.ContainerStatus) string {
 
 // ---- One-shot containers ----
 
-// RunOneShot creates a container in an owned pod, runs it to completion
-// and removes it, returning its exit code. The container inherits the
-// pod's ownership labels. On failure the last log lines are logged.
+// RunOneShot creates a container in an owned pod and runs it to
+// completion, returning its exit code. The exited container stays in the
+// pod, so its logs remain readable until the pod is removed or the
+// container runs again. It inherits the pod's ownership labels. On
+// failure the last log lines are logged.
 func (d *Driver) RunOneShot(ctx context.Context, podID string, spec runtime.ContainerSpec) (int, error) {
 	pause, err := d.inspectOwnedPod(ctx, podID)
 	if err != nil {
@@ -829,11 +831,6 @@ func (d *Driver) RunOneShot(ctx context.Context, podID string, spec runtime.Cont
 	if err != nil {
 		return -1, err
 	}
-	defer func() {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		_ = d.removeContainer(rctx, id)
-	}()
 	code, err := d.runToCompletion(ctx, id)
 	if err == nil && code != 0 {
 		d.logger.Warn("one-shot container failed", "pod", pause.Name, "container", spec.Name, "exitCode", code,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -235,7 +236,10 @@ func (s *session) runOnce(ctx context.Context, inst *PodInstance, inits, mains [
 	if err := rt.StartPod(ctx, st.ID); err != nil {
 		return err
 	}
-	for _, c := range inits {
+	for i, c := range inits {
+		// The container stays in the Pod; mark it so it is not taken
+		// for a main container.
+		c.Labels = runtime.MergeLabels(c.Labels, map[string]string{runtime.LabelInit: strconv.Itoa(i)})
 		code, err := rt.RunOneShot(ctx, st.ID, c)
 		if err != nil {
 			return err

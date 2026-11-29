@@ -42,6 +42,8 @@ type fakeRuntime struct {
 	ready func(p runtime.PodStatus) bool
 	// oneShot returns the exit code of a one-shot container.
 	oneShot func(pod, container string) int
+	// oneShotSpecs records every one-shot container that ran.
+	oneShotSpecs []runtime.ContainerSpec
 	// applied is the newest config generation kc-ctrl reported.
 	applied *ctrlv1.Config
 	// violations collects broken invariants.
@@ -275,6 +277,7 @@ func (f *fakeRuntime) RunOneShot(_ context.Context, id string, spec runtime.Cont
 		return -1, runtime.ErrNotFound
 	}
 	code := f.oneShot(podLabel(p.status), spec.Name)
+	f.oneShotSpecs = append(f.oneShotSpecs, spec)
 	f.event("run %s/%s exit=%d", podLabel(p.status), spec.Name, code)
 	return code, nil
 }

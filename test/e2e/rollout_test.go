@@ -260,10 +260,18 @@ func TestIngressProbesRollout(t *testing.T) {
 	for _, p := range list {
 		if p.Labels[runtime.LabelRole] == "hook" {
 			hooks[p.Labels[runtime.LabelPod]] = true
+			if p.State != "Exited" {
+				t.Errorf("finished hook pod %s is %s, want Exited", p.Name, p.State)
+			}
 		}
 	}
 	if !hooks["api-migrate"] || hooks["api-seed"] {
 		t.Errorf("hook pods after install: %v (want api-migrate kept, api-seed deleted)", keysOf(hooks))
+	}
+
+	// A finished hook's logs stay readable.
+	if out := h.mustRun("logs", "job/api-migrate", "--release", rel); !strings.Contains(out, "migrating to v1") {
+		t.Errorf("logs of the finished hook Job:\n%s", out)
 	}
 
 	ld := startLoad(port, host, 10)
