@@ -5,9 +5,10 @@ both tools on one Docker engine: [chart](chart) for `kube-compose`,
 [compose.yaml](compose.yaml) for Docker Compose.
 
 Recorded on 29 November 2026 on macOS (arm64) with Docker Desktop (Engine
-29.5.2), `kube-compose` v0.0.2-beta and Docker Compose v5.1.4. The video draws
-the recorded output; long waits are sped up and marked, and some lines are
-replaced with `…`.
+29.5.2) and Docker Compose v5.1.4, using a development build of `kube-compose`
+(`137ae84`, six commits after v0.0.2-beta). In v0.0.2-beta, `history` shows a
+later time for superseded revisions. The video draws the recorded output; long
+waits are sped up and marked, and some lines are replaced with `…`.
 
 ## Run it yourself
 
@@ -47,8 +48,8 @@ timeout. Any error or non-200 answer counted as a failure.
 
 | | Failed requests | Time per upgrade |
 | :--- | ---: | ---: |
-| `kube-compose`, two replicas | 0 of 5,582 | about 17 s |
-| Docker Compose, one container | 36 of 1,712 | about 1.8 s |
+| `kube-compose`, two replicas | 0 of 5,544 | about 17 s |
+| Docker Compose, one container | 36 of 1,714 | about 1.8 s |
 
 The comparison uses a plain Compose file. A fixed host port allows only one
 container, so Compose recreates it. A reverse proxy and extra rollout steps can

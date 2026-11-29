@@ -16,7 +16,7 @@ no Kubernetes cluster.
 | In this demo | `kube-compose` | Docker Compose |
 | :--- | :--- | :--- |
 | Input | Helm chart | `compose.yaml` |
-| Five upgrades at 50 requests per second | 0 of 5,582 failed | 36 of 1,712 failed |
+| Five upgrades at 50 requests per second | 0 of 5,544 failed | 36 of 1,714 failed |
 | Time per upgrade | about 17 s | about 1.8 s |
 | A release that never becomes ready | rolled back with `--rollback-on-failure` | stays in service, marked unhealthy |
 | Release history and rollback | built in | not built in |
