@@ -155,6 +155,14 @@ func (s systemdScope) systemctl(ctx context.Context, out io.Writer, args ...stri
 	return nil
 }
 
+// resetFailed clears the failed state systemd keeps for stopped units,
+// one at a time: it errors on units systemd has already forgotten.
+func (s systemdScope) resetFailed(ctx context.Context, services []string) {
+	for _, svc := range services {
+		_ = s.systemctl(ctx, io.Discard, "reset-failed", svc)
+	}
+}
+
 // hostCaps detects the local host. A reachable Podman API gives the
 // full picture; otherwise /proc and /sys are read directly.
 func hostCaps(ctx context.Context, socket string) (runtime.Capabilities, *podman.Driver) {
@@ -319,17 +327,26 @@ func runDeploy(ctx context.Context, out, errOut io.Writer, release, ref string, 
 	}
 	services := res.Services()
 	if *sf.daemonReload {
-		// Pods whose units were removed keep running until stopped.
-		for _, n := range wr.Removed {
-			if strings.HasSuffix(n, ".pod") {
-				if err := scope.systemctl(ctx, io.Discard, "stop", quadlet.ServiceName(n)); err != nil {
-					fmt.Fprintf(errOut, "warning: %v\n", err)
+		// Pods and containers whose units were removed keep running
+		// until stopped: Pods first, which stops their containers.
+		var gone []string
+		for _, ext := range []string{".pod", ".container"} {
+			for _, n := range wr.Removed {
+				if filepath.Ext(n) == ext {
+					gone = append(gone, quadlet.ServiceName(n))
 				}
+			}
+		}
+		for _, svc := range gone {
+			if err := scope.systemctl(ctx, io.Discard, "stop", svc); err != nil {
+				fmt.Fprintf(errOut, "warning: %v\n", err)
 			}
 		}
 		if err := scope.systemctl(ctx, out, "daemon-reload"); err != nil {
 			return err
 		}
+		// Containers killed after their grace period end "failed".
+		scope.resetFailed(ctx, gone)
 	} else {
 		fmt.Fprintf(out, "next: systemctl %sdaemon-reload\n", userFlag(scope))
 	}
@@ -536,9 +553,7 @@ func runUndeploy(ctx context.Context, out io.Writer, release string, sf *systemd
 		}
 		// Containers killed after their grace period end "failed";
 		// forget them with their units.
-		if len(all) > 0 {
-			_ = scope.systemctl(ctx, io.Discard, append([]string{"reset-failed"}, all...)...)
-		}
+		scope.resetFailed(ctx, all)
 	}
 	m, err := materializer.New(materializer.Options{ConfigRoot: cfg.ConfigRoot, SecretRoot: cfg.SecretRoot, AllowDiskSecrets: true})
 	if err != nil {

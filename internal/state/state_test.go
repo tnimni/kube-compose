@@ -120,6 +120,37 @@ func TestRevisionHistory(t *testing.T) {
 	}
 }
 
+// Like Helm's LAST DEPLOYED, a superseded revision keeps the time it was
+// deployed, so history stays in order.
+func TestSupersededRevisionKeepsItsTime(t *testing.T) {
+	clock := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"), Options{Now: func() time.Time { return clock }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deployed []time.Time
+	for i := 1; i <= 2; i++ {
+		clock = clock.Add(time.Hour)
+		if _, err := s.CreateRevision(Revision{Release: "app", Status: StatusPendingInstall}); err != nil {
+			t.Fatal(err)
+		}
+		clock = clock.Add(time.Minute)
+		if err := s.SetStatus("app", i, StatusDeployed, ""); err != nil {
+			t.Fatal(err)
+		}
+		deployed = append(deployed, clock)
+	}
+	hist, err := s.History("app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range hist {
+		if !r.UpdatedAt.Equal(deployed[i]) {
+			t.Errorf("revision %d (%s) updated at %v, want %v", r.Number, r.Status, r.UpdatedAt, deployed[i])
+		}
+	}
+}
+
 func TestConcurrentRevisionsAcrossHandles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), DBFileName)
 	const writers, each = 4, 10

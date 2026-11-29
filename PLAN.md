@@ -168,7 +168,8 @@ type Driver interface {
 	RemovePod(ctx context.Context, podID string, force bool) error
 	ListPods(ctx context.Context, release string) ([]PodStatus, error)
 
-	// One-shot Jobs & InitContainers (blocks until exit or context cancel)
+	// One-shot Jobs & InitContainers (blocks until exit or context cancel).
+	// The exited container stays in the Pod, for its logs.
 	RunOneShot(ctx context.Context, podID string, spec ContainerSpec) (int, error)
 
 	// Inspection & Operations

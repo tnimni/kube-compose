@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -372,6 +373,42 @@ func TestHookDeletePolicyAndJobs(t *testing.T) {
 	}
 	if indexOf(f2.Events(), "run once/") >= 0 {
 		t.Error("workloads must not be applied after a failed pre-install hook")
+	}
+}
+
+// A Job's finished containers stay in its Pod, so its initContainers
+// must be marked as such: `logs job/<name>` shows the main container.
+func TestJobInitContainersAreMarked(t *testing.T) {
+	dir := writeChart(t, map[string]string{
+		"Chart.yaml": "apiVersion: v2\nname: initjob\nversion: 0.1.0\n",
+		"templates/job.yaml": `apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      initContainers:
+        - {name: wait, image: "busybox:1.36", command: ["true"]}
+        - {name: fetch, image: "busybox:1.36", command: ["true"]}
+      containers:
+        - {name: run, image: "busybox:1.36", command: ["true"]}
+`,
+	})
+	f := newFakeRuntime(t)
+	d, _ := newTestDeployer(t, f)
+	if _, err := d.Up(context.Background(), input(t, dir, "ij", false)); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, c := range f.oneShotSpecs {
+		if i, ok := c.Labels[runtime.LabelInit]; ok {
+			got[c.Name] = i
+		}
+	}
+	if want := map[string]string{"wait": "0", "fetch": "1"}; !maps.Equal(got, want) {
+		t.Errorf("init labels = %v, want %v", got, want)
 	}
 }
 

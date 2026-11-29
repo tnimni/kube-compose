@@ -23,6 +23,8 @@ import (
 type Driver struct {
 	c      *Client
 	logger *slog.Logger
+	// bindWait is how long creates wait for a stale bind source.
+	bindWait time.Duration
 
 	mu   sync.Mutex
 	info *HostInfo
@@ -50,7 +52,7 @@ func New(opts Options) (*Driver, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
-	return &Driver{c: NewClient(sock), logger: opts.Logger}, nil
+	return &Driver{c: NewClient(sock), logger: opts.Logger, bindWait: defaultBindWait}, nil
 }
 
 // Name returns "podman".
@@ -335,13 +337,13 @@ func (d *Driver) CreatePod(ctx context.Context, spec runtime.PodSpec) (runtime.P
 		req := containerRequest(&spec, c, created.ID, caps)
 		req.Labels[runtime.LabelInit] = strconv.Itoa(i)
 		req.RestartPolicy = "no"
-		if err := d.c.do(ctx, http.MethodPost, "/containers/create", nil, req, nil); err != nil {
+		if err := d.createContainer(ctx, req, nil); err != nil {
 			return cleanup(fmt.Errorf("create init container %s: %w", c.Name, err))
 		}
 	}
 	for i := range spec.Containers {
 		c := &spec.Containers[i]
-		if err := d.c.do(ctx, http.MethodPost, "/containers/create", nil, containerRequest(&spec, c, created.ID, caps), nil); err != nil {
+		if err := d.createContainer(ctx, containerRequest(&spec, c, created.ID, caps), nil); err != nil {
 			return cleanup(fmt.Errorf("create container %s: %w", c.Name, err))
 		}
 	}
@@ -530,14 +532,27 @@ func (d *Driver) tailLogs(ctx context.Context, id string, n int) string {
 
 // StopPod stops every container of an owned pod.
 func (d *Driver) StopPod(ctx context.Context, podID string, graceSeconds int) error {
-	if _, err := d.inspectOwnedPod(ctx, podID); err != nil {
+	p, err := d.inspectOwnedPod(ctx, podID)
+	if err != nil {
 		return err
 	}
 	if graceSeconds < 0 {
 		graceSeconds = 0
 	}
-	return d.c.do(ctx, http.MethodPost, "/pods/"+url.PathEscape(podID)+"/stop",
-		url.Values{"t": {strconv.Itoa(graceSeconds)}}, nil, nil)
+	q := url.Values{"t": {strconv.Itoa(graceSeconds)}}
+	if err := d.c.do(ctx, http.MethodPost, "/pods/"+url.PathEscape(podID)+"/stop", q, nil, nil); err != nil {
+		return err
+	}
+	if p.InfraContainerID == "" {
+		return nil
+	}
+	// Podman leaves the infra container running when every other
+	// container has already exited, as in a finished Job's pod.
+	err = d.c.do(ctx, http.MethodPost, "/containers/"+url.PathEscape(p.InfraContainerID)+"/stop", q, nil, nil)
+	if errors.Is(err, runtime.ErrNotFound) {
+		return nil
+	}
+	return err
 }
 
 // RemovePod removes an owned pod and its containers. A missing pod is not
@@ -662,9 +677,11 @@ func normalizePodState(state string, cs []runtime.ContainerStatus) string {
 
 // ---- One-shot containers ----
 
-// RunOneShot creates a container in an owned pod, runs it to completion
-// and removes it, returning its exit code. The container inherits the
-// pod's ownership labels. On failure the last log lines are logged.
+// RunOneShot creates a container in an owned pod and runs it to
+// completion, returning its exit code. The exited container stays in the
+// pod, so its logs remain readable until the pod is removed or the
+// container runs again. It inherits the pod's ownership labels. On
+// failure the last log lines are logged.
 func (d *Driver) RunOneShot(ctx context.Context, podID string, spec runtime.ContainerSpec) (int, error) {
 	p, err := d.inspectOwnedPod(ctx, podID)
 	if err != nil {
@@ -689,14 +706,9 @@ func (d *Driver) RunOneShot(ctx context.Context, podID string, spec runtime.Cont
 		}
 	}
 	var created idResponse
-	if err := d.c.do(ctx, http.MethodPost, "/containers/create", nil, req, &created); err != nil {
+	if err := d.createContainer(ctx, req, &created); err != nil {
 		return -1, err
 	}
-	defer func() {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
-		_ = d.removeContainer(rctx, created.ID)
-	}()
 	code, err := d.runToCompletion(ctx, created.ID)
 	if err == nil && code != 0 {
 		d.logger.Warn("one-shot container failed", "pod", p.Name, "container", spec.Name, "exitCode", code,

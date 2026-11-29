@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -114,5 +115,63 @@ func TestDeploySystemdLifecycle(t *testing.T) {
 func TestDeployRequiresSystemdTarget(t *testing.T) {
 	if _, err := run(t, "deploy", "x", "chart", "--target", "kubernetes"); err == nil || !strings.Contains(err.Error(), "only \"systemd\"") {
 		t.Fatalf("want a target error, got %v", err)
+	}
+}
+
+// An upgrade that removes Pods stops them and clears the failed state
+// systemd would otherwise keep for units whose files are gone.
+func TestDeployForgetsRemovedUnits(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(dataDirEnv, filepath.Join(root, "data", "kube-compose"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(root, "run"))
+	t.Setenv("CONTAINER_HOST", "unix://"+filepath.Join(root, "missing.sock"))
+	calls := filepath.Join(root, "systemctl.log")
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(bin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Records every call in place of systemctl.
+	script := "#!/bin/sh\necho \"$*\" >>'" + calls + "'\n"
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte(script), 0o700); err != nil { //nolint:gosec // test script
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	chart := filepath.Join("..", "..", "test", "charts", "minimal-web")
+	args := []string{"deploy", "shop", chart, "--target", "systemd", "--output-dir", filepath.Join(root, "units"),
+		"--secret-dir", filepath.Join(root, "secrets"), "--allow-disk-secrets", "--vip-mode", "secondary",
+		"--ctrl-image", "localhost/kube-compose/kc-ctrl:test", "--daemon-reload"}
+	if out, err := run(t, args...); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out)
+	}
+	if err := os.Remove(calls); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(t, append(args, "--set", "replicas=1")...); err != nil {
+		t.Fatalf("upgrade: %v\n%s", err, out)
+	}
+	b, err := os.ReadFile(calls) //nolint:gosec // test path
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSpace(string(b)), "\n")
+	for i, c := range got {
+		got[i] = strings.TrimPrefix(c, "--user ")
+	}
+	reload := slices.Index(got, "daemon-reload")
+	if reload < 0 {
+		t.Fatalf("no daemon-reload: %q", got)
+	}
+	for _, unit := range []string{"shop-web-1-pod.service", "shop-web-1-web.service"} {
+		if i := slices.Index(got, "stop "+unit); i < 0 || i > reload {
+			t.Errorf("%s not stopped before daemon-reload: %q", unit, got)
+		}
+		if i := slices.Index(got, "reset-failed "+unit); i < reload {
+			t.Errorf("%s not reset after daemon-reload: %q", unit, got)
+		}
+	}
+	for _, c := range got {
+		if strings.Contains(c, "web-0") {
+			t.Errorf("a kept unit was touched: %q", c)
+		}
 	}
 }

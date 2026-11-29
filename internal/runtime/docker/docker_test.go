@@ -591,8 +591,14 @@ func TestRunOneShot(t *testing.T) {
 	if err != nil || code != 7 {
 		t.Fatalf("code %d err %v", code, err)
 	}
-	if f.find("r_default_web-0_job") != nil || !f.images["busybox:2"] {
-		t.Fatal("one-shot container must be removed and its image pulled")
+	if f.find("r_default_web-0_job") == nil || !f.images["busybox:2"] {
+		t.Fatal("one-shot container must stay for its logs, and its image be pulled")
+	}
+	if code, err := d.RunOneShot(context.Background(), st.ID, runtime.ContainerSpec{Name: "job", Image: "busybox:2"}); err != nil || code != 7 {
+		t.Fatalf("second run: code %d err %v", code, err)
+	}
+	if err := d.RemovePod(context.Background(), st.ID, true); err != nil || f.find("r_default_web-0_job") != nil {
+		t.Fatalf("removing the pod must remove its one-shot containers: %v", err)
 	}
 }
 

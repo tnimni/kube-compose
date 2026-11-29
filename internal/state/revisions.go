@@ -198,7 +198,8 @@ func (s *Store) DeployedRevision(release string) (Revision, error) {
 }
 
 // SetStatus updates the status of revision n. Marking a revision
-// deployed supersedes every other deployed revision of the release.
+// deployed supersedes every other deployed revision of the release;
+// those keep the time they were deployed, as in Helm.
 func (s *Store) SetStatus(release string, n int, status RevisionStatus, description string) error {
 	return s.update(func(tx *bolt.Tx) error {
 		revs := revisionsBucket(tx, release)
@@ -231,7 +232,6 @@ func (s *Store) SetStatus(release string, n int, status RevisionStatus, descript
 			}
 			for i := range others {
 				others[i].Status = StatusSuperseded
-				others[i].UpdatedAt = now
 				if err := putRevision(revs, &others[i]); err != nil {
 					return err
 				}
