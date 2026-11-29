@@ -1,0 +1,4 @@
+replicas: 2
+appVersion: v1
+# true makes the readiness probe fail, to simulate a broken release.
+broken: false

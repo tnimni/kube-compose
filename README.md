@@ -6,6 +6,26 @@ no Kubernetes cluster.
 > **Status: beta (`0.0.2-beta`).** Good for trying charts locally. Read
 > [Gaps](#gaps) before relying on it.
 
+## Demo
+
+`kube-compose` and Docker Compose running the same web app on one Docker engine
+(1 min 47 s):
+
+![kube-compose and Docker Compose compared: install, upgrade under load, a broken release, and rollback](docs/demo/demo.gif)
+
+| In this demo | `kube-compose` | Docker Compose |
+| :--- | :--- | :--- |
+| Input | Helm chart | `compose.yaml` |
+| Five upgrades at 50 requests per second | 0 of 5,582 failed | 36 of 1,712 failed |
+| Time per upgrade | about 17 s | about 1.8 s |
+| A release that never becomes ready | rolled back with `--rollback-on-failure` | stays in service, marked unhealthy |
+| Release history and rollback | built in | not built in |
+
+Docker Compose is the better choice if you build images from a Dockerfile, want
+file watching, or do not need Kubernetes charts.
+[Video file (MP4)](docs/demo/demo.mp4) ·
+[how it was recorded and how to run it](docs/demo/README.md)
+
 ## Introduction
 
 `kube-compose` is a single binary. It renders a chart with the embedded Helm SDK
