@@ -3,7 +3,7 @@
 Run Helm charts on one machine with Podman or Docker, using Helm's commands and
 no Kubernetes cluster.
 
-> **Status: beta (`0.0.2-beta`).** Good for trying charts locally. Read
+> **Status: beta (`0.0.3-beta`).** Good for trying charts locally. Read
 > [Gaps](#gaps) before relying on it.
 
 ## Demo
@@ -76,7 +76,7 @@ from the [releases page](https://github.com/tnimni/kube-compose/releases), or
 with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
-V=v0.0.2-beta
+V=v0.0.3-beta
 P=darwin_arm64        # or darwin_amd64, linux_amd64, linux_arm64
 gh release download $V -R tnimni/kube-compose -p "kube-compose_${V}_${P}.tar.gz" -p checksums.txt
 shasum -a 256 --ignore-missing -c checksums.txt     # Linux: sha256sum
@@ -177,8 +177,8 @@ The full guide is [USAGE.md](USAGE.md).
 - GitHub Actions runs the end-to-end suite on Docker on Linux. The Podman suite
   is run by hand on macOS with a rootless Podman Machine, not on a native Linux
   host.
-- Not tested end to end: `oci://` charts, ACME, and removing a systemd release
-  on a real systemd host.
+- Not tested: ACME, `oci://` registries that need a login or TLS, and
+  `deploy --target systemd` on a Linux host other than the Podman Machine VM.
 
 ## Development
 
@@ -193,8 +193,8 @@ GitHub Actions lints, tests and builds every push to `master` and every pull
 request. Pushing a version tag also publishes a release with the archives:
 
 ```bash
-git tag v0.0.2-beta
-git push origin v0.0.2-beta
+git tag v0.0.3-beta
+git push origin v0.0.3-beta
 ```
 
 The release also publishes `kc-ctrl` to Docker Hub when the version in the

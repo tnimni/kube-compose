@@ -6,8 +6,8 @@ both tools on one Docker engine: [chart](chart) for `kube-compose`,
 
 Recorded on 29 November 2026 on macOS (arm64) with Docker Desktop (Engine
 29.5.2) and Docker Compose v5.1.4, using a development build of `kube-compose`
-(`137ae84`, six commits after v0.0.2-beta). In v0.0.2-beta, `history` shows a
-later time for superseded revisions. The video draws the recorded output; long
+(`137ae84`; its code is released as v0.0.3-beta). In v0.0.2-beta, `history`
+shows a later time for superseded revisions. The video draws the recorded output; long
 waits are sped up and marked, and some lines are replaced with `…`.
 
 ## Run it yourself
